@@ -80,6 +80,7 @@ int world_add_ent(world_t *w, int type, double x, double y)
 void world_start_level(world_t *w, int level)
 {
     char buf[96];
+    const level_def_t *def;
 
     if (level < 1) level = 1;
     if (level > LEVEL_MAX) level = LEVEL_MAX;
@@ -97,7 +98,12 @@ void world_start_level(world_t *w, int level)
     /* level_build 只重写地图与实体，玩家状态由调用方负责保留 */
     level_build(w, level);
 
-    snprintf(buf, sizeof(buf), "%s", level_def(level)->hint);
+    /* 每章第一关额外报一次章节名，让玩家知道换地图了 */
+    def = level_def(level);
+    if (level > 1 && level_chapter_of(level - 1) != def->chapter)
+        snprintf(buf, sizeof(buf), "%s —— %s", level_chapter_name(def->chapter), def->hint);
+    else
+        snprintf(buf, sizeof(buf), "%s", def->hint);
     world_say(w, buf);
 }
 
@@ -182,10 +188,13 @@ static void do_shoot(world_t *w)
         w->enemies_left--;
 
         if (best->big) {
+            char buf[96];
             w->boss_alive = 0;
             w->boss_hp    = 0.0;
             w->score += 1500;
-            world_say(w, "深渊之主倒下了 · +1500");
+            snprintf(buf, sizeof(buf), "%s 倒下了 · +1500",
+                     level_def(w->level)->boss_name);
+            world_say(w, buf);
         } else {
             w->score += 250;
             world_say(w, "击杀 +250");

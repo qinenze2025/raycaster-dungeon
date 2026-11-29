@@ -5,7 +5,7 @@
  *   1. 把地图切成 3x3 个 8x8 的格子，每个格子里随机放一个 4~6 格的房间
  *   2. 用 L 形走廊把左右、上下相邻的房间连起来（网格生成树，天然连通）
  *   3. 随机加几条环路，免得走来走去只有一条道
- *   4. 按主题给墙体分配材质，在一格厚的墙上贴几扇装饰木门
+ *   4. 按主题给墙体分配材质，在一格厚的墙上贴几扇装饰门
  *   5. 找出离出生点最远的房间放传送门，再往其余房间撒敌人和补给
  *   6. 用 BFS 验证出生点确实能走到传送门，不通就补一条走廊兜底
  */
@@ -17,13 +17,36 @@
 
 typedef struct { int x0, y0, x1, y1; } room_t;
 
-/* 五关的参数表。玩家能明显感觉到：怪变多、变硬、跑得快、咬得疼 */
+/* 15 关的参数表，每 5 关一个章节。
+ * 玩家能明显感觉到：怪变多、变硬、跑得快、咬得疼；
+ * 每章第 5 关守着一只 Boss，跨章节时连墙面和地面的配色都换掉。 */
 static const level_def_t LEVELS[LEVEL_MAX] = {
-    { "灰石地牢", "清光敌人，走进绿色传送门",        4, 100.0, 1.55, 12.0, 0, 0 },
-    { "苔藓洞窟", "洞里的东西比上面更耐打",          5, 130.0, 1.70, 14.0, 0, 1 },
-    { "赤砖墓道", "砖墙背后藏着更多东西",            6, 160.0, 1.85, 16.0, 0, 2 },
-    { "铁门回廊", "注意拐角，它们会绕后",            7, 200.0, 2.00, 18.0, 0, 3 },
-    { "深渊王座", "击败守门的深渊之主，才能逃出去",  5, 230.0, 2.05, 20.0, 1, 4 }
+    /* ---------------- 第一章 · 灰石地牢 ---------------- */
+    { "灰石地牢",   "清光敌人，走进绿色传送门",       0, 0,  4, 100.0, 1.55, 12.0, 0, "",         0.0 },
+    { "苔藓洞窟",   "洞里的东西比上面更耐打",         0, 1,  5, 130.0, 1.70, 14.0, 0, "",         0.0 },
+    { "赤砖墓道",   "砖墙背后藏着更多东西",           0, 2,  6, 160.0, 1.85, 16.0, 0, "",         0.0 },
+    { "铁门回廊",   "注意拐角，它们会绕后",           0, 3,  7, 200.0, 2.00, 18.0, 0, "",         0.0 },
+    { "深渊王座",   "击败守门的深渊之主，才能逃出去", 0, 4,  5, 230.0, 2.05, 20.0, 1, "深渊之主", 520.0 },
+
+    /* ---------------- 第二章 · 熔火矿脉 ---------------- */
+    { "熔岩裂口",   "脚下的缝里全是岩浆，别停",       1, 5,  8, 230.0, 2.10, 21.0, 0, "",         0.0 },
+    { "灰烬矿道",   "烧焦的矿车后面有东西在动",       1, 5,  9, 260.0, 2.15, 22.0, 0, "",         0.0 },
+    { "熔炉大厅",   "这里的热浪能把人烤干",           1, 6,  9, 290.0, 2.20, 23.0, 0, "",         0.0 },
+    { "岩浆回廊",   "它们比你更熟悉这片火海",         1, 6, 10, 320.0, 2.25, 24.0, 0, "",         0.0 },
+    { "熔核祭坛",   "熔核巨像醒了，它守着出口",       1, 6,  6, 340.0, 2.30, 26.0, 1, "熔核巨像", 720.0 },
+
+    /* ---------------- 第三章 · 霜寂深渊 ---------------- */
+    { "霜蚀岩窟",   "呼吸都结冰了，速战速决",         2, 7, 10, 350.0, 2.30, 25.0, 0, "",         0.0 },
+    { "寒晶长廊",   "冰面会反光，别被晃了眼",         2, 7, 11, 380.0, 2.35, 26.0, 0, "",         0.0 },
+    { "虚空回廊",   "这里的黑暗是有重量的",           2, 8, 11, 410.0, 2.40, 27.0, 0, "",         0.0 },
+    { "星陨前庭",   "再往前就是它沉睡的地方",         2, 8, 12, 440.0, 2.45, 28.0, 0, "",         0.0 },
+    { "终焉深渊",   "击败深渊主宰，你就能离开这里",   2, 8,  7, 470.0, 2.50, 30.0, 1, "深渊主宰", 980.0 }
+};
+
+static const char *CHAPTER_NAMES[CHAPTER_MAX] = {
+    "第一章 · 灰石地牢",
+    "第二章 · 熔火矿脉",
+    "第三章 · 霜寂深渊"
 };
 
 const level_def_t *level_def(int level)
@@ -31,6 +54,24 @@ const level_def_t *level_def(int level)
     if (level < 1) level = 1;
     if (level > LEVEL_MAX) level = LEVEL_MAX;
     return &LEVELS[level - 1];
+}
+
+int level_chapter_of(int level)
+{
+    int ch;
+    if (level < 1) level = 1;
+    if (level > LEVEL_MAX) level = LEVEL_MAX;
+    ch = (level - 1) / LEVELS_PER_CHAPTER;
+    if (ch < 0) ch = 0;
+    if (ch >= CHAPTER_MAX) ch = CHAPTER_MAX - 1;
+    return ch;
+}
+
+const char *level_chapter_name(int chapter)
+{
+    if (chapter < 0) chapter = 0;
+    if (chapter >= CHAPTER_MAX) chapter = CHAPTER_MAX - 1;
+    return CHAPTER_NAMES[chapter];
 }
 
 /* ---------------- 随机数 ---------------- */
@@ -112,7 +153,9 @@ static void link_rooms(world_t *w, const room_t *a, const room_t *b, int th)
 
 static void paint_walls(world_t *w, int theme, int level)
 {
-    int x, y, doors = 0, max_doors = (theme == 3) ? 10 : 7;
+    int x, y, doors = 0;
+    int door_tile = (theme >= 7) ? 8 : 4;         /* 冰窟里换成寒铁门 */
+    int max_doors = (theme == 3 || theme == 6 || theme == 8) ? 10 : 7;
 
     for (y = 0; y < MAP_H; y++) {
         for (x = 0; x < MAP_W; x++) {
@@ -126,13 +169,17 @@ static void paint_walls(world_t *w, int theme, int level)
             case 2:  t = (h < 62) ? 2 : (h < 92 ? 1 : 3); break;   /* 砖窑 */
             case 3:  t = (h < 46) ? 1 : (h < 90 ? 2 : 3); break;   /* 铁厅 */
             case 4:  t = (h < 42) ? 3 : (h < 82 ? 1 : 2); break;   /* 深渊 */
+            case 5:  t = (h < 70) ? 5 : (h < 92 ? 2 : 1); break;   /* 熔岩浅层 */
+            case 6:  t = (h < 54) ? 5 : (h < 86 ? 2 : 1); break;   /* 熔岩深处 */
+            case 7:  t = (h < 78) ? 6 : (h < 94 ? 1 : 7); break;   /* 冰窟 */
+            case 8:  t = (h < 60) ? 7 : (h < 88 ? 6 : 1); break;   /* 虚空 */
             default: t = (h < 68) ? 1 : (h < 90 ? 2 : 3); break;   /* 石牢 */
             }
             w->map[y][x] = t;
         }
     }
 
-    /* 只在一格厚、并且两侧都能走的墙上贴木门，纯装饰，
+    /* 只在一格厚、并且两侧都能走的墙上贴装饰门，纯装饰，
        门和墙一样拦人，不会把路封死 */
     for (y = 1; y < MAP_H - 1 && doors < max_doors; y++) {
         for (x = 1; x < MAP_W - 1 && doors < max_doors; x++) {
@@ -147,7 +194,7 @@ static void paint_walls(world_t *w, int theme, int level)
             horz = lf && rt && !up && !dn;
 
             if ((vert || horz) && (rnd() % 100) < 40) {
-                w->map[y][x] = 4;
+                w->map[y][x] = door_tile;
                 doors++;
             }
         }
@@ -236,6 +283,8 @@ void level_build(world_t *w, int level)
 
     g_rs = 0x9E3779B9u ^ ((unsigned int)level * 2654435761u);
     if (g_rs == 0) g_rs = 12345u;
+
+    w->chapter = def->chapter;
 
     /* 1. 清空成实心墙，再挖房间 */
     memset(w->map, 0, sizeof(w->map));
@@ -344,21 +393,22 @@ void level_build(world_t *w, int level)
         }
     }
 
-    /* Boss：守在传送门旁边，明显更大一圈 */
+    /* Boss：守在传送门旁边，明显更大一圈，越往后的章节越难缠 */
     if (def->boss) {
         double bx = w->exit_x, by = w->exit_y - 1.3;
+        double bhp = def->boss_hp > 0.0 ? def->boss_hp : 520.0;
         if (fabs(bx - w->px) < 2.0 && fabs(by - w->py) < 2.0) by = w->exit_y + 1.3;
 
         if (world_add_ent(w, ENT_ENEMY, bx, by) == 0) {
             int k = w->ent_n - 1;
-            w->ents[k].hp    = 520.0;
-            w->ents[k].speed = 1.45;
-            w->ents[k].dmg   = 26.0;
-            w->ents[k].scale = 1.75;
+            w->ents[k].hp    = bhp;
+            w->ents[k].speed = 1.45 + 0.10 * def->chapter;
+            w->ents[k].dmg   = 26.0 + 4.0 * def->chapter;
+            w->ents[k].scale = 1.75 + 0.10 * def->chapter;
             w->ents[k].big   = 1;
             w->boss_alive = 1;
-            w->boss_hp    = 520.0;
-            w->boss_max   = 520.0;
+            w->boss_hp    = bhp;
+            w->boss_max   = bhp;
         }
     }
 

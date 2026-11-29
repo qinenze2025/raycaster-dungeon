@@ -18,7 +18,7 @@
 enum {
     ST_READY = 0,   /* 还没开始，显示操作说明 */
     ST_PLAY,
-    ST_WIN,         /* 五关全部通过 */
+    ST_WIN,         /* 全部章节通关 */
     ST_DEAD,
     ST_PAUSE
 };
@@ -63,6 +63,7 @@ typedef struct {
     double exit_x, exit_y;
 
     int    level;                  /* 当前关卡 1..LEVEL_MAX */
+    int    chapter;                /* 所属章节 0..2，决定地面与墙体的背景配色 */
     const char *level_name;
     double level_time;             /* 本关用时 */
 

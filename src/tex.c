@@ -5,8 +5,8 @@
 #include <string.h>
 
 uint32_t g_tex_wall[WALL_KINDS + 1][TEX_AREA];
-uint32_t g_tex_floor[TEX_AREA];
-uint32_t g_tex_ceil[TEX_AREA];
+uint32_t g_tex_floor[TEX_CHAPTERS][TEX_AREA];
+uint32_t g_tex_ceil[TEX_CHAPTERS][TEX_AREA];
 uint32_t g_tex_spr[SPR_COUNT][TEX_AREA];
 
 /* ---------------- 噪声 ---------------- */
@@ -166,34 +166,188 @@ static void gen_door(uint32_t *t, int seed)
     }
 }
 
+/* ---------------- 第二、三章的墙材质 ---------------- */
+
+static int cl(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+/* 玄武岩 + 岩浆裂缝：暗色岩体里透出橙红色光。
+ * 裂缝用 |噪声 - 0.5| 很窄的区间来刻，比随机撒点更像裂纹 */
+static void gen_basalt(uint32_t *t, int seed)
+{
+    int x, y;
+    for (y = 0; y < TEX; y++) {
+        for (x = 0; x < TEX; x++) {
+            double n = fbm((double)x, (double)y, 9.0, seed);
+            int v = 34 + (int)(n * 30);
+            int r = v + 7, g = v + 2, b = v;
+
+            double c = fbm((double)x * 0.85 + 11.0, (double)y * 0.85 - 7.0,
+                           17.0, seed + 77);
+            double d = fabs(c - 0.5);
+
+            if (d < 0.032) {                       /* 裂缝芯，最亮 */
+                double k = 1.0 - d / 0.032;
+                r = cl((int)(118 + 137 * k));
+                g = cl((int)(38 + 96 * k));
+                b = cl((int)(14 + 34 * k));
+            } else if (d < 0.070) {                /* 裂缝外一圈余温 */
+                double k = (0.070 - d) / 0.038;
+                r = cl(r + (int)(78 * k));
+                g = cl(g + (int)(30 * k));
+                b = cl(b + (int)(8 * k));
+            }
+            if ((x % 32) < 1 || (y % 32) < 1) { r -= 14; g -= 12; b -= 10; }
+
+            t[y * TEX + x] = fb_rgb(cl(r), cl(g), cl(b));
+        }
+    }
+}
+
+/* 冰晶墙：青蓝色晶体，斜向裂纹 + 块状晶面明暗 */
+static void gen_ice(uint32_t *t, int seed)
+{
+    int x, y;
+    for (y = 0; y < TEX; y++) {
+        for (x = 0; x < TEX; x++) {
+            double n = fbm((double)x, (double)y, 10.0, seed);
+            int v = 104 + (int)(n * 76);
+            /* 每个 32x32 的晶面单独一个明暗，晶体才有块感 */
+            int facet = (int)(grid(x / 32, y / 32, seed + 13) * 36.0) - 13;
+            int r = (int)(v * 0.46) + facet;
+            int g = (int)(v * 0.84) + 34 + facet;
+            int b = (int)(v * 0.99) + 52 + facet;
+
+            /* 冰裂：细白线 */
+            double c = fbm((double)x * 1.1 - 5.0, (double)y * 1.1 + 9.0,
+                           22.0, seed + 55);
+            double d = fabs(c - 0.5);
+            if (d < 0.020) {
+                double k = 1.0 - d / 0.020;
+                r = cl(r + (int)(130 * k));
+                g = cl(g + (int)(120 * k));
+                b = cl(b + (int)(96 * k));
+            }
+            /* 斜向切面反光 */
+            if (((x + y * 2) % 64) < 2) { r += 30; g += 34; b += 38; }
+            /* 砌缝，比石墙浅，冰面不该有深沟 */
+            if ((x % 32) < 1 || (y % 32) < 1) { r -= 20; g -= 24; b -= 26; }
+
+            t[y * TEX + x] = fb_rgb(cl(r), cl(g), cl(b));
+        }
+    }
+}
+
+/* 虚空石：紫黑岩体 + 零星星点 + 边缘幽光 */
+static void gen_void(uint32_t *t, int seed)
+{
+    int x, y;
+    for (y = 0; y < TEX; y++) {
+        for (x = 0; x < TEX; x++) {
+            double n = fbm((double)x, (double)y, 12.0, seed);
+            int v = 26 + (int)(n * 26);
+            int r = v + 14, g = (int)(v * 0.72), b = v + 30;
+
+            /* 紫色雾斑 */
+            double m = fbm((double)x - 30.0, (double)y + 18.0, 15.0, seed + 21);
+            if (m > 0.58) {
+                double k = (m - 0.58) / 0.42;
+                r = cl(r + (int)(60 * k));
+                b = cl(b + (int)(86 * k));
+            }
+            /* 星点 */
+            if (grid(x, y, seed + 91) > 0.986) { r = 226; g = 216; b = 246; }
+            /* 砌缝 */
+            if ((x % 32) < 1 || (y % 32) < 1) { r -= 10; g -= 10; b -= 8; }
+
+            t[y * TEX + x] = fb_rgb(cl(r), cl(g), cl(b));
+        }
+    }
+}
+
+/* 寒铁门：两块金属门板 + 中缝 + 横向加强筋 + 铆钉 */
+static void gen_iron_door(uint32_t *t, int seed)
+{
+    int x, y;
+    for (y = 0; y < TEX; y++) {
+        for (x = 0; x < TEX; x++) {
+            double n = fbm((double)x * 0.7, (double)y * 2.2, 8.0, seed);
+            int v = 86 + (int)(n * 40);
+            int r = v - 6, g = v + 2, b = v + 18;
+
+            if (x >= 30 && x <= 33) { r -= 40; g -= 40; b -= 36; }  /* 门缝 */
+            if (x < 4 || x > 59)     { r -= 18; g -= 18; b -= 14; }  /* 边框 */
+
+            /* 两道加强筋 */
+            if ((y > 14 && y < 21) || (y > 43 && y < 50)) {
+                r += 22; g += 24; b += 26;
+                if (y == 15 || y == 44) { r += 14; g += 14; b += 14; }
+            }
+            /* 铆钉 */
+            if ((y % 16) == 6 && (x % 16) == 7) { r += 54; g += 54; b += 58; }
+
+            t[y * TEX + x] = fb_rgb(cl(r), cl(g), cl(b));
+        }
+    }
+}
+
 /* ---------------- 地面与天花板 ---------------- */
 
-static void gen_floor(uint32_t *t, int seed)
+/* style 0 石砖地牢，1 熔岩矿道，2 冰霜深渊 */
+static void gen_floor(uint32_t *t, int seed, int style)
 {
     int x, y;
     for (y = 0; y < TEX; y++) {
         for (x = 0; x < TEX; x++) {
             int tx = x / 32, ty = y / 32;
             double n = fbm((double)x, (double)y, 6.0, seed + tx * 7 + ty * 13);
-            int v = 92 + (int)(n * 46) + (tx ^ ty) * 6;
+            int v, r, g, b;
+            int seam = ((x % 32) < 2 || (y % 32) < 2);
 
-            if ((x % 32) < 2 || (y % 32) < 2) v -= 40;   /* 砖缝 */
-            if (grid(x, y, seed + 5) > 0.965) v += 26;   /* 小碎石反光 */
+            if (style == 1) {                      /* 熔岩地面：黑岩缝里透红光 */
+                v = 30 + (int)(n * 26);
+                r = v + 12; g = (int)(v * 0.62); b = (int)(v * 0.55);
+                if (seam) {
+                    double k = 0.45 + 0.55 * vnoise((double)x, (double)y, 9.0, seed + 3);
+                    r = cl((int)(116 + 78 * k));
+                    g = cl((int)(34 + 44 * k));
+                    b = cl((int)(16 + 18 * k));
+                } else if (grid(x, y, seed + 5) > 0.972) {
+                    r += 40; g += 14;
+                }
+            } else if (style == 2) {               /* 冰面：霜蓝 + 白霜纹 */
+                v = 84 + (int)(n * 60) + (tx ^ ty) * 5;
+                r = (int)(v * 0.58);
+                g = (int)(v * 0.80) + 18;
+                b = (int)(v * 0.96) + 34;
+                if (seam) { r -= 26; g -= 30; b -= 30; }
+                if (grid(x, y, seed + 5) > 0.968) { r += 34; g += 34; b += 34; }
+            } else {                               /* 石砖地面 */
+                v = 92 + (int)(n * 46) + (tx ^ ty) * 6;
+                r = v + 6; g = v; b = v - 10;
+                if (seam) v -= 40;
+                if (grid(x, y, seed + 5) > 0.965) v += 26;
+                r = v + 6; g = v; b = v - 10;
+            }
 
-            t[y * TEX + x] = fb_rgb(v + 6, v, v - 10);
+            t[y * TEX + x] = fb_rgb(cl(r), cl(g), cl(b));
         }
     }
 }
 
-static void gen_ceil(uint32_t *t, int seed)
+static void gen_ceil(uint32_t *t, int seed, int style)
 {
     int x, y;
     for (y = 0; y < TEX; y++) {
         for (x = 0; x < TEX; x++) {
             double n = fbm((double)x, (double)y, 14.0, seed);
             int v = 40 + (int)(n * 30);
-            if ((x % 32) < 1 || (y % 32) < 1) v -= 12;
-            t[y * TEX + x] = fb_rgb(v + 4, v + 2, v);
+            int r = v + 4, g = v + 2, b = v;
+
+            if (style == 1) { r += 16; g = (int)(g * 0.7); b = (int)(b * 0.6); }
+            else if (style == 2) { r = (int)(r * 0.7); g += 8; b += 30; }
+
+            if ((x % 32) < 1 || (y % 32) < 1) { r -= 12; g -= 12; b -= 12; }
+            t[y * TEX + x] = fb_rgb(cl(r), cl(g), cl(b));
         }
     }
 }
@@ -388,13 +542,24 @@ static void gen_portal(uint32_t *t)
 
 void tex_init(void)
 {
+    int ch;
+
+    /* 第一章 · 灰石地牢 */
     gen_stone(g_tex_wall[1], 1001);
     gen_brick(g_tex_wall[2], 2002);
     gen_moss (g_tex_wall[3], 3003);
     gen_door (g_tex_wall[4], 4004);
 
-    gen_floor(g_tex_floor, 5005);
-    gen_ceil (g_tex_ceil,  6006);
+    /* 第二章 · 熔火矿脉 / 第三章 · 霜寂深渊 */
+    gen_basalt   (g_tex_wall[5], 7007);
+    gen_ice      (g_tex_wall[6], 8008);
+    gen_void     (g_tex_wall[7], 9009);
+    gen_iron_door(g_tex_wall[8], 10010);
+
+    for (ch = 0; ch < TEX_CHAPTERS; ch++) {
+        gen_floor(g_tex_floor[ch], 5005 + ch * 101, ch);
+        gen_ceil (g_tex_ceil[ch],  6006 + ch * 101, ch);
+    }
 
     gen_slime (g_tex_spr[SPR_SLIME]);
     gen_coin  (g_tex_spr[SPR_COIN]);

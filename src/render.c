@@ -85,11 +85,16 @@ static void bar(fb_t *fb, double x0, double y0, double x1, double y1,
 
 /* ---------------- 地面与天花板 ---------------- */
 
-static void draw_planes(fb_t *fb, const cam_t *c)
+static void draw_planes(fb_t *fb, const world_t *w, const cam_t *c)
 {
     int W = fb->w, H = fb->h;
     int half = H / 2;
     int y, x;
+    int ch = w->chapter;
+
+    if (ch < 0 || ch >= TEX_CHAPTERS) ch = 0;
+    const uint32_t *texF = g_tex_floor[ch];      /* 每章换一套地面/天花板配色 */
+    const uint32_t *texC = g_tex_ceil[ch];
 
     double rdx0 = c->dirX - c->planeX, rdy0 = c->dirY - c->planeY;
     double rdx1 = c->dirX + c->planeX, rdy1 = c->dirY + c->planeY;
@@ -117,8 +122,8 @@ static void draw_planes(fb_t *fb, const cam_t *c)
             int ty = (int)(TEX * (fy - cy)) & (TEX - 1);
             int off = ty * TEX + tx;
 
-            rowF[x] = shade(g_tex_floor[off], lvl);
-            rowC[x] = shade(g_tex_ceil[off], lvl);
+            rowF[x] = shade(texF[off], lvl);
+            rowC[x] = shade(texC[off], lvl);
 
             fx += stepX;
             fy += stepY;
@@ -443,7 +448,7 @@ void render_frame(fb_t *fb, const world_t *w)
 
     make_cam(w, &cam, yaw);
 
-    draw_planes(fb, &cam);
+    draw_planes(fb, w, &cam);
     draw_walls(fb, w, &cam);
     draw_sprites(fb, w, &cam);
     draw_weapon(fb, w);

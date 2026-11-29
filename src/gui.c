@@ -235,7 +235,7 @@ static void draw_crosshair(HDC dc, int W, int H)
 
 static void draw_hud(HDC dc, const world_t *w, int W, int H)
 {
-    wchar_t buf[128], msg[128], name[64];
+    wchar_t buf[128], msg[128], name[64], chname[64];
 
     /* --- 左上：分数 --- */
     text(dc, 28, 20, L"分数", RGB(168, 176, 190), f_small, 0);
@@ -247,8 +247,9 @@ static void draw_hud(HDC dc, const world_t *w, int W, int H)
     swprintf(buf, 128, L"第 %d / %d 关 · %ls", w->level, LEVEL_MAX, name);
     text(dc, W / 2, 22, buf, RGB(250, 214, 130), f_ui, 1);
 
-    /* --- 中间：关卡内用时 --- */
-    swprintf(buf, 128, L"%.0f 秒", w->level_time);
+    /* --- 中间：章节 + 关卡内用时 --- */
+    to_wide(level_chapter_name(level_chapter_of(w->level)), chname, 64);
+    swprintf(buf, 128, L"%ls    %.0f 秒", chname, w->level_time);
     text(dc, W / 2, 46, buf, RGB(150, 158, 172), f_small, 1);
 
     /* --- 右上：剩余敌人 --- */
@@ -264,7 +265,8 @@ static void draw_hud(HDC dc, const world_t *w, int W, int H)
         double r = w->boss_hp / w->boss_max;
 
         if (r < 0.0) r = 0.0;
-        text(dc, bx, by - 20, L"深 渊 之 主", RGB(220, 160, 230), f_small, 0);
+        to_wide(level_def(w->level)->boss_name, name, 64);
+        text(dc, bx, by - 20, name, RGB(220, 160, 230), f_small, 0);
         box(dc, bx, by, bw, bh, br_bar_bg);
         box(dc, bx + 2, by + 2, (int)((bw - 4) * r), bh - 4, br_boss);
     }
@@ -314,13 +316,13 @@ static void draw_hud(HDC dc, const world_t *w, int W, int H)
 
 static void overlay(HDC dc, const world_t *w, int W, int H)
 {
-    wchar_t buf[128], name[64];
+    wchar_t buf[128], name[64], chname[64];
 
     if (w->state == ST_PLAY) return;
 
     if (w->state == ST_READY) {
         text(dc, W / 2, H / 2 - 132, L"地 牢 逃 逸", RGB(246, 248, 252), f_title, 1);
-        text(dc, W / 2, H / 2 - 90, L"纯 C 手写光线投射 · 无引擎 · 无贴图资源 · 五关闯关",
+        text(dc, W / 2, H / 2 - 90, L"纯 C 手写光线投射 · 无引擎 · 无贴图资源 · 十五章闯关",
              RGB(150, 200, 170), f_ui, 1);
 
         text(dc, W / 2, H / 2 - 40, L"W A S D   移动 / 侧移", RGB(230, 234, 240), f_ui, 1);
@@ -329,10 +331,10 @@ static void overlay(HDC dc, const world_t *w, int W, int H)
         text(dc, W / 2, H / 2 + 50, L"Shift  奔跑      R  重新开始      Esc  菜单 / 退出",
              RGB(230, 234, 240), f_ui, 1);
 
-        to_wide(w->level_name ? w->level_name : "", name, 64);
-        swprintf(buf, 128, L"第 1 关 · %ls", name);
+        to_wide(level_chapter_name(level_chapter_of(w->level)), chname, 64);
+        swprintf(buf, 128, L"%ls   第 %d 关", chname, w->level);
         text(dc, W / 2, H / 2 + 96, buf, RGB(250, 210, 120), f_ui, 1);
-        text(dc, W / 2, H / 2 + 122, L"清光敌人 → 走进传送门 → 进入下一关，共五关",
+        text(dc, W / 2, H / 2 + 122, L"三章共 15 关，每章尽头守着一只 Boss",
              RGB(180, 188, 200), f_small, 1);
         text(dc, W / 2, H / 2 + 160, L"点击窗口开始", RGB(150, 200, 170), f_h1, 1);
     } else if (w->state == ST_PAUSE) {
@@ -361,7 +363,7 @@ static void overlay(HDC dc, const world_t *w, int W, int H)
              RGB(120, 128, 142), f_small, 1);
     } else if (w->state == ST_WIN) {
         text(dc, W / 2, H / 2 - 110, L"逃 出 地 牢", RGB(150, 240, 180), f_title, 1);
-        text(dc, W / 2, H / 2 - 58, L"五关全部通过", RGB(180, 210, 190), f_ui, 1);
+        text(dc, W / 2, H / 2 - 58, L"三章十五关全部通过", RGB(180, 210, 190), f_ui, 1);
 
         swprintf(buf, 128, L"最终得分   %d", w->score);
         text(dc, W / 2, H / 2 - 16, buf, RGB(246, 248, 252), f_num, 1);
@@ -639,6 +641,22 @@ static void make_gdi(void)
 
 /* ---------------- 无窗口截图模式 ---------------- */
 
+/* 截图取景用：机位附近有没有金币/药水/弹药。
+ * 有的话镜头会贴在一个巨大的精灵上，整幅画面都被糊住 */
+static int pickup_near(const world_t *w, double x, double y)
+{
+    int k;
+    for (k = 0; k < w->ent_n; k++) {
+        const ent_t *e = &w->ents[k];
+        double dx, dy;
+        if (!e->active || e->type == ENT_ENEMY || e->type == ENT_PORTAL) continue;
+        dx = e->x - x;
+        dy = e->y - y;
+        if (dx * dx + dy * dy < 0.72) return 1;      /* 约 0.85 格 */
+    }
+    return 0;
+}
+
 /* mode: 0 游戏中  1 开火瞬间  2 开始界面  3 暂停菜单 */
 static int shot_mode(const char *out, int level, int mode)
 {
@@ -698,6 +716,7 @@ static int shot_mode(const char *out, int level, int mode)
                     double cy  = target->y - sin(ang) * dist;
 
                     if (!world_can_stand(&g_w, cx, cy)) continue;
+                    if (pickup_near(&g_w, cx, cy)) continue;
                     if (cl > 0.0 &&
                         (!world_can_stand(&g_w, cx - cl, cy) ||
                          !world_can_stand(&g_w, cx + cl, cy) ||
@@ -765,7 +784,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     if (make_canvas() != 0) return 1;
     make_gdi();
 
-    /* --shot 出图 out.bmp [关卡 1-5] [fire|ready]：无窗口渲染一帧并存盘 */
+    /* --shot 出图 out.bmp [关卡 1-15] [fire|ready|menu]：无窗口渲染一帧并存盘 */
     if (argv && argc >= 3 && wcscmp(argv[1], L"--shot") == 0) {
         char path[512];
         int  level = (argc > 3) ? _wtoi(argv[3]) : 1;
