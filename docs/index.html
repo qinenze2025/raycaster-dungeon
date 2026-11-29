@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>地牢逃逸 · 纯 C 手写光线投射 3D 游戏</title>
+<style>
+  :root{
+    --bg:#f5f7fa; --card:#ffffff; --ink:#1b2028; --muted:#5d6673;
+    --line:#e3e8ef; --green:#2e7d5b; --green-dark:#22624a;
+    --gold:#a9761c; --lava:#b4471f; --ice:#2b6c8f;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font-family:"Segoe UI","Microsoft YaHei","PingFang SC",system-ui,-apple-system,sans-serif;
+    line-height:1.75; -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:920px;margin:0 auto;padding:0 24px 80px}
+  header{padding:64px 0 8px;text-align:center}
+  h1{font-size:clamp(30px,5vw,44px);margin:0 0 10px;letter-spacing:.14em}
+  .sub{color:var(--muted);font-size:16px;margin:0 auto;max-width:640px}
+  .tags{margin-top:18px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
+  .tag{
+    font-size:13px;padding:3px 11px;border-radius:999px;
+    background:#eef3f1;color:var(--green-dark);border:1px solid #dbe8e2;
+  }
+  .shot{
+    margin:32px 0 0;border-radius:14px;overflow:hidden;
+    background:#0d1117;border:1px solid var(--line);
+    box-shadow:0 18px 40px -18px rgba(20,30,45,.45);
+  }
+  .shot img{display:block;width:100%;height:auto}
+  .cap{font-size:13px;color:var(--muted);text-align:center;margin:10px 0 0}
+  .cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin:34px 0 8px}
+  .btn{
+    display:inline-block;padding:12px 26px;border-radius:10px;text-decoration:none;
+    font-size:15px;font-weight:600;border:1px solid transparent;transition:.15s;
+  }
+  .btn-main{background:var(--green);color:#fff}
+  .btn-main:hover{background:var(--green-dark)}
+  .btn-ghost{background:#fff;color:var(--ink);border-color:#d5dce6}
+  .btn-ghost:hover{border-color:#9fb0c4}
+  h2{
+    font-size:21px;margin:64px 0 6px;padding-left:12px;
+    border-left:4px solid var(--green);line-height:1.3;
+  }
+  h2 + .lead{color:var(--muted);font-size:14px;margin:0 0 22px;padding-left:13px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:18px}
+  .card{
+    background:var(--card);border:1px solid var(--line);border-radius:12px;
+    overflow:hidden;box-shadow:0 2px 10px rgba(20,30,45,.04);
+  }
+  .card img{display:block;width:100%;height:auto;border-bottom:1px solid var(--line)}
+  .card .body{padding:14px 16px 16px}
+  .card h3{margin:0 0 4px;font-size:15px}
+  .card p{margin:0;font-size:13px;color:var(--muted);line-height:1.65}
+  .c1 h3{color:#4a5568} .c2 h3{color:var(--lava)} .c3 h3{color:var(--ice)}
+  table{width:100%;border-collapse:collapse;background:var(--card);
+    border:1px solid var(--line);border-radius:12px;overflow:hidden;font-size:14px}
+  th,td{padding:11px 14px;text-align:left;border-bottom:1px solid var(--line)}
+  th{background:#fafbfd;font-weight:600;color:var(--muted);font-size:13px}
+  tr:last-child td{border-bottom:none}
+  kbd{
+    display:inline-block;padding:1px 7px;border-radius:5px;background:#f0f3f8;
+    border:1px solid #d8dfe9;border-bottom-width:2px;
+    font-family:Consolas,Menlo,monospace;font-size:13px;color:#2d3748;
+  }
+  ul.feat{list-style:none;padding:0;margin:0;display:grid;gap:12px}
+  ul.feat li{
+    background:var(--card);border:1px solid var(--line);border-radius:10px;
+    padding:14px 16px;font-size:14px;
+  }
+  ul.feat b{color:var(--green-dark)}
+  code{
+    background:#f0f3f8;padding:2px 6px;border-radius:5px;
+    font-family:Consolas,Menlo,monospace;font-size:13px;color:#31394a;
+  }
+  pre{
+    background:#0d1117;color:#d7dde7;padding:16px 18px;border-radius:10px;
+    overflow-x:auto;font-size:13px;line-height:1.7;
+    font-family:Consolas,Menlo,monospace;
+  }
+  .note{
+    background:#fff8e8;border:1px solid #f0dfb8;border-radius:10px;
+    padding:14px 16px;font-size:13.5px;color:#6b5622;
+  }
+  footer{
+    margin-top:70px;padding-top:22px;border-top:1px solid var(--line);
+    text-align:center;font-size:13px;color:var(--muted);
+  }
+  footer a{color:var(--green-dark);text-decoration:none}
+  @media (max-width:560px){
+    header{padding-top:40px}
+    .cta{flex-direction:column;align-items:stretch}
+    .btn{text-align:center}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>地 牢 逃 逸</h1>
+  <p class="sub">
+    用 <b>C 语言从零手写</b>的第一人称 3D 地牢闯关游戏。没有游戏引擎、没有 OpenGL、没有显卡加速，
+    仓库里也没有一张图片素材——你看到的砖墙、冰晶、岩浆、史莱姆，全部是程序启动时用数学公式算出来的。
+  </p>
+  <div class="tags">
+    <span class="tag">纯 C11</span>
+    <span class="tag">Win32 + GDI</span>
+    <span class="tag">零第三方库</span>
+    <span class="tag">15 关 · 3 章节</span>
+    <span class="tag">约 3300 行</span>
+  </div>
+</header>
+
+<div class="shot">
+  <img src="demo.gif" alt="游戏实际运行录屏">
+</div>
+<p class="cap">上面这段不是效果图，是程序自己的 <code>--anim</code> 模式按脚本跑了一遍、逐帧导出后合成的真实运行画面。</p>
+
+<div class="cta">
+  <a class="btn btn-main" href="https://github.com/qinenze2025/raycaster-dungeon/raw/main/release/dungeon.exe">
+    下载 Windows 版（双击即玩 · 176 KB）
+  </a>
+  <a class="btn btn-ghost" href="https://github.com/qinenze2025/raycaster-dungeon">
+    查看源码
+  </a>
+</div>
+<p class="cap">下载后双击 <code>dungeon.exe</code> 即可，不需要装编译器，不需要任何运行库。</p>
+
+<h2>三个章节，一张图换一套世界</h2>
+<p class="lead">每 5 关一个章节，墙面、地面、天花板的材质整套换掉，每章最后一关守着一只 Boss。</p>
+
+<div class="cards">
+  <div class="card c1">
+    <img src="screenshot.png" alt="第一章 灰石地牢">
+    <div class="body">
+      <h3>第一章 · 灰石地牢</h3>
+      <p>石墙、砖墙、苔藓、木门。走廊尽头站着一只史莱姆，右下角是手枪、小地图与生命弹药面板。</p>
+    </div>
+  </div>
+  <div class="card c2">
+    <img src="lava.png" alt="第二章 熔火矿脉">
+    <div class="body">
+      <h3>第二章 · 熔火矿脉</h3>
+      <p>黑曜玄武岩上刻着橙红岩浆裂缝，地面是黑岩夹熔岩缝。第 10 关守着熔核巨像。</p>
+    </div>
+  </div>
+  <div class="card c3">
+    <img src="frost.png" alt="第三章 霜寂深渊">
+    <div class="body">
+      <h3>第三章 · 霜寂深渊</h3>
+      <p>明亮冰蓝晶体墙、细白冰裂，间或有带星点的紫黑虚空石，门换成寒铁门。尽头是深渊主宰。</p>
+    </div>
+  </div>
+</div>
+
+<h2>怎么玩</h2>
+<p class="lead">清光本关所有敌人 → 走进绿色传送门 → 自动进入下一关。三个章节 15 关全通即逃脱成功。</p>
+
+<table>
+  <tr><th style="width:34%">按键</th><th>作用</th></tr>
+  <tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd></td><td>前进 / 左平移 / 后退 / 右平移</td></tr>
+  <tr><td>鼠标移动</td><td>转向（点击窗口锁定指针）</td></tr>
+  <tr><td>鼠标左键</td><td>开火（按住连射）</td></tr>
+  <tr><td><kbd>Shift</kbd></td><td>奔跑</td></tr>
+  <tr><td><kbd>F11</kbd></td><td>全屏 / 还原，画面会等比铺满窗口</td></tr>
+  <tr><td><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></td><td>标题界面直接跳到第一 / 二 / 三章</td></tr>
+  <tr><td><kbd>Esc</kbd></td><td>暂停菜单（继续 / 重玩本关 / 退出游戏）</td></tr>
+  <tr><td><kbd>R</kbd></td><td>整局重开；死亡后从本关重试</td></tr>
+</table>
+
+<h2>它是怎么算出来的</h2>
+<p class="lead">核心只有一句话：每一列像素射一条光线，撞到墙就停下，按距离决定这一列画多高。</p>
+
+<ul class="feat">
+  <li><b>DDA 逐格求交</b>　沿着光线在网格里一格一格走，只在真正跨越格子边界时才做一次判断，一列像素最多几十次循环。</li>
+  <li><b>垂直距离修正</b>　直接用直线距离画墙会得到鱼眼畸变，改用投影到视线方向的垂直距离，画面才是直的。</li>
+  <li><b>逐列深度缓冲</b>　每列记下墙的距离，画怪物时只有更近才允许出现，于是怪物走到拐角会被正确裁掉半个身子。</li>
+  <li><b>逐像素地面投射</b>　地平线以下每一行对应世界里一条固定距离的横线，沿这条线等距取样，地面才是"铺开"的而不是一块平色。</li>
+  <li><b>贴图全是数学</b>　整数哈希 + 双线性值噪声，三倍频叠加。砖缝、岩浆裂纹、冰裂、铆钉、史莱姆的眼睛，都是算出来的，可复现、可截图。</li>
+  <li><b>关卡现场生成</b>　3×3 房间网格 + L 形走廊 + 随机环路，用 BFS 泛洪验证连通性；随机数用关卡号做种子，所以第 3 关每次都长得一样，但和第 1 关完全不同。</li>
+</ul>
+
+<h2>自己编译</h2>
+<p class="lead">只依赖 gcc 与 Windows 自带的 gdi32 / user32 / shell32，不需要任何第三方库。</p>
+
+<pre>gcc -std=c11 -O2 -Wall -Wextra -mwindows -o dungeon.exe ^
+    src/gui.c src/render.c src/world.c src/level.c src/tex.c src/fb.c ^
+    -lgdi32 -luser32 -lshell32 -lm</pre>
+
+<p class="note">
+  也可以直接双击仓库里的 <code>run.bat</code>，它会自动调用 gcc 编译并启动；或者用 <code>make</code>、<code>cmake -B build &amp;&amp; cmake --build build</code>。
+</p>
+
+<footer>
+  <p>
+    <a href="https://github.com/qinenze2025/raycaster-dungeon">GitHub 仓库</a> ·
+    <a href="https://github.com/qinenze2025/raycaster-dungeon#readme">完整 README</a>
+  </p>
+  <p>纯 C11 · Win32 · GDI，无引擎、无第三方库、无图片素材。</p>
+</footer>
+
+</div>
+</body>
+</html>
