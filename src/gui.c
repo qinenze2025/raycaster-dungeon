@@ -3,8 +3,9 @@
  *
  * 分工：
  *   render.c  负责往 480x300 的帧缓冲里画 3D 画面（纯计算，不碰窗口）
+ *   world.c   负责规则：移动、碰撞、战斗、关卡推进
  *   gui.c     负责开窗口、收键盘鼠标、把帧缓冲放大 2 倍贴到窗口，
- *             再用 GDI 在上面画血条、小地图、准星和文字
+ *             再用 GDI 在上面画血条、小地图、准星、暂停菜单
  *
  * 这样拆的好处是文字用 GDI 绘制，中文清晰不糊；3D 画面按 480x300 渲染，
  * 放大后天然带一层复古颗粒感，同时把每帧的像素计算量压到四分之一。
@@ -14,6 +15,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
+#include <windowsx.h>
 #include <shellapi.h>
 #include <math.h>
 #include <stdio.h>
@@ -22,6 +24,7 @@
 #include <wchar.h>
 
 #include "fb.h"
+#include "level.h"
 #include "render.h"
 #include "tex.h"
 #include "world.h"
@@ -49,9 +52,14 @@ static POINT    g_center;
 static double   g_mouse_dx;
 static double   g_last_time;
 
+/* 暂停菜单 */
+static int      g_menu_sel;
+#define MENU_N 3
+
 /* 缓存画刷，避免每帧创建几百个 GDI 对象 */
 static HBRUSH   br_wall, br_floor, br_player, br_enemy, br_exit;
 static HBRUSH   br_bar_bg, br_bar_hp, br_bar_ammo, br_shadow;
+static HBRUSH   br_sel, br_boss;
 
 static HFONT    f_title, f_h1, f_num, f_ui, f_small, f_tiny;
 
@@ -106,6 +114,59 @@ static void to_wide(const char *utf8, wchar_t *out, int n)
     MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out, n);
 }
 
+/* ---------------- 暂停菜单 ---------------- */
+
+static const wchar_t *MENU_TEXT[MENU_N] = {
+    L"继 续 游 戏",
+    L"重 玩 本 关",
+    L"退 出 游 戏"
+};
+
+/* 菜单项的位置，绘制与鼠标点击共用同一套计算 */
+static void menu_rect(int i, int W, int H, RECT *r)
+{
+    int bw = 280, bh = 44, gap = 12;
+    int top = H / 2 - 10;
+
+    r->left   = W / 2 - bw / 2;
+    r->right  = W / 2 + bw / 2;
+    r->top    = top + i * (bh + gap);
+    r->bottom = r->top + bh;
+}
+
+static void release_mouse(void);
+static void capture_mouse(HWND hwnd);
+static void quit_game(void);
+
+static void retry_level(void)
+{
+    g_w.hp   = g_w.hp_max;
+    g_w.ammo = g_w.ammo_max;
+    world_start_level(&g_w, g_w.level);
+    g_w.state = ST_PLAY;
+    g_last_time = now_sec();
+    memset(g_keys, 0, sizeof(g_keys));
+}
+
+static void menu_move(int d)
+{
+    g_menu_sel = (g_menu_sel + d + MENU_N) % MENU_N;
+}
+
+static void menu_choose(int i)
+{
+    if (i == 0) {                        /* 继续游戏 */
+        g_w.state = ST_PLAY;
+        g_last_time = now_sec();
+        capture_mouse(g_hwnd);
+    } else if (i == 1) {                 /* 重玩本关 */
+        retry_level();
+        capture_mouse(g_hwnd);
+    } else {                             /* 退出游戏 */
+        quit_game();
+    }
+}
+
 /* ---------------- HUD ---------------- */
 
 static void draw_minimap(HDC dc, const world_t *w, int x, int y, int cell)
@@ -136,6 +197,7 @@ static void draw_minimap(HDC dc, const world_t *w, int x, int y, int cell)
     for (i = 0; i < w->ent_n; i++) {
         const ent_t *e = &w->ents[i];
         if (!e->active || e->type != ENT_ENEMY || e->dying > 0.0) continue;
+        if (e->big) continue;                 /* Boss 在血条上单独显示 */
         box(dc, x + (int)(e->x * cell) - 1, y + (int)(e->y * cell) - 1,
             cell - 1, cell - 1, br_enemy);
     }
@@ -161,8 +223,6 @@ static void draw_crosshair(HDC dc, int W, int H)
 {
     int cx = W / 2, cy = H / 2;
     int i;
-    HPEN pen = CreatePen(PS_SOLID, 2, RGB(240, 244, 250));
-    HPEN old = (HPEN)SelectObject(dc, pen);
 
     for (i = 3; i < 11; i++) {
         SetPixelV(dc, cx + i, cy, RGB(240, 244, 250));
@@ -171,25 +231,43 @@ static void draw_crosshair(HDC dc, int W, int H)
         SetPixelV(dc, cx, cy - i, RGB(240, 244, 250));
     }
     SetPixelV(dc, cx, cy, RGB(255, 210, 90));
-
-    SelectObject(dc, old);
-    DeleteObject(pen);
 }
 
 static void draw_hud(HDC dc, const world_t *w, int W, int H)
 {
-    wchar_t buf[128], msg[128];
+    wchar_t buf[128], msg[128], name[64];
 
     /* --- 左上：分数 --- */
     text(dc, 28, 20, L"分数", RGB(168, 176, 190), f_small, 0);
     swprintf(buf, 128, L"%d", w->score);
     text(dc, 28, 36, buf, RGB(246, 248, 252), f_num, 0);
 
+    /* --- 中间：关卡 --- */
+    to_wide(w->level_name ? w->level_name : "", name, 64);
+    swprintf(buf, 128, L"第 %d / %d 关 · %ls", w->level, LEVEL_MAX, name);
+    text(dc, W / 2, 22, buf, RGB(250, 214, 130), f_ui, 1);
+
+    /* --- 中间：关卡内用时 --- */
+    swprintf(buf, 128, L"%.0f 秒", w->level_time);
+    text(dc, W / 2, 46, buf, RGB(150, 158, 172), f_small, 1);
+
     /* --- 右上：剩余敌人 --- */
     text(dc, W - 28, 20, L"剩余敌人", RGB(168, 176, 190), f_small, 2);
     swprintf(buf, 128, L"%d", w->enemies_left);
     text(dc, W - 28, 36, buf, w->enemies_left ? RGB(246, 160, 150) : RGB(150, 240, 180),
          f_num, 2);
+
+    /* --- Boss 血条 --- */
+    if (w->boss_alive > 0.0 && w->boss_max > 0.0) {
+        int bw = 300, bh = 12;
+        int bx = W / 2 - bw / 2, by = H - 92;
+        double r = w->boss_hp / w->boss_max;
+
+        if (r < 0.0) r = 0.0;
+        text(dc, bx, by - 20, L"深 渊 之 主", RGB(220, 160, 230), f_small, 0);
+        box(dc, bx, by, bw, bh, br_bar_bg);
+        box(dc, bx + 2, by + 2, (int)((bw - 4) * r), bh - 4, br_boss);
+    }
 
     /* --- 左下：生命条 --- */
     {
@@ -213,14 +291,14 @@ static void draw_hud(HDC dc, const world_t *w, int W, int H)
     text(dc, 28, H - 36, buf, RGB(226, 232, 240), f_ui, 0);
 
     /* --- 底部中间：操作提示 --- */
-    text(dc, W / 2, H - 34, L"WASD 移动    左键 开火    Shift 奔跑    R 重来",
+    text(dc, W / 2, H - 34, L"WASD 移动    左键 开火    Shift 奔跑    Esc 菜单",
          RGB(150, 158, 172), f_small, 1);
 
     /* --- 右下：小地图 --- */
     draw_minimap(dc, w, W - 148, H - 148, 5);
 
-    /* --- 中间：提示消息 --- */
-    if (w->msg_t > 0.0 && w->msg[0]) {
+    /* --- 中间：提示消息（暂停时不画，免得压住菜单标题） --- */
+    if (w->state == ST_PLAY && w->msg_t > 0.0 && w->msg[0]) {
         int a = (int)(w->msg_t * 255.0);
         if (a > 255) a = 255;
         to_wide(w->msg, msg, 128);
@@ -236,40 +314,68 @@ static void draw_hud(HDC dc, const world_t *w, int W, int H)
 
 static void overlay(HDC dc, const world_t *w, int W, int H)
 {
-    wchar_t buf[128];
+    wchar_t buf[128], name[64];
 
     if (w->state == ST_PLAY) return;
 
     if (w->state == ST_READY) {
-        text(dc, W / 2, H / 2 - 116, L"地 牢 逃 逸", RGB(246, 248, 252), f_title, 1);
-        text(dc, W / 2, H / 2 - 74, L"纯 C 手写光线投射 · 无引擎 · 无贴图资源",
-             RGB(150, 200, 170), f_small, 1);
+        text(dc, W / 2, H / 2 - 132, L"地 牢 逃 逸", RGB(246, 248, 252), f_title, 1);
+        text(dc, W / 2, H / 2 - 90, L"纯 C 手写光线投射 · 无引擎 · 无贴图资源 · 五关闯关",
+             RGB(150, 200, 170), f_ui, 1);
 
-        text(dc, W / 2, H / 2 - 24, L"W A S D   移动 / 侧移", RGB(230, 234, 240), f_ui, 1);
-        text(dc, W / 2, H / 2 + 6,  L"鼠标      转向（点击窗口锁定指针）", RGB(230, 234, 240), f_ui, 1);
-        text(dc, W / 2, H / 2 + 36, L"鼠标左键  开火", RGB(230, 234, 240), f_ui, 1);
-        text(dc, W / 2, H / 2 + 66, L"Shift     奔跑      R  重新开始      Esc  释放指针",
+        text(dc, W / 2, H / 2 - 40, L"W A S D   移动 / 侧移", RGB(230, 234, 240), f_ui, 1);
+        text(dc, W / 2, H / 2 - 10, L"鼠标      转向（点击窗口锁定指针）", RGB(230, 234, 240), f_ui, 1);
+        text(dc, W / 2, H / 2 + 20, L"鼠标左键  开火", RGB(230, 234, 240), f_ui, 1);
+        text(dc, W / 2, H / 2 + 50, L"Shift  奔跑      R  重新开始      Esc  菜单 / 退出",
              RGB(230, 234, 240), f_ui, 1);
 
-        text(dc, W / 2, H / 2 + 116, L"清除六个敌人，走进绿色传送门即可逃出",
-             RGB(250, 210, 120), f_ui, 1);
-        text(dc, W / 2, H / 2 + 148, L"点击窗口开始", RGB(150, 200, 170), f_h1, 1);
+        to_wide(w->level_name ? w->level_name : "", name, 64);
+        swprintf(buf, 128, L"第 1 关 · %ls", name);
+        text(dc, W / 2, H / 2 + 96, buf, RGB(250, 210, 120), f_ui, 1);
+        text(dc, W / 2, H / 2 + 122, L"清光敌人 → 走进传送门 → 进入下一关，共五关",
+             RGB(180, 188, 200), f_small, 1);
+        text(dc, W / 2, H / 2 + 160, L"点击窗口开始", RGB(150, 200, 170), f_h1, 1);
     } else if (w->state == ST_PAUSE) {
-        text(dc, W / 2, H / 2 - 40, L"已暂停", RGB(246, 248, 252), f_title, 1);
-        text(dc, W / 2, H / 2 + 14, L"按 P 继续", RGB(180, 188, 200), f_ui, 1);
+        int i;
+
+        text(dc, W / 2, H / 2 - 132, L"已 暂 停", RGB(246, 248, 252), f_title, 1);
+        to_wide(w->level_name ? w->level_name : "", name, 64);
+        swprintf(buf, 128, L"第 %d / %d 关 · %ls", w->level, LEVEL_MAX, name);
+        text(dc, W / 2, H / 2 - 84, buf, RGB(160, 196, 176), f_ui, 1);
+
+        for (i = 0; i < MENU_N; i++) {
+            RECT r;
+            menu_rect(i, W, H, &r);
+
+            if (i == g_menu_sel) {
+                box(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, br_sel);
+                text(dc, W / 2, r.top + 9, MENU_TEXT[i], RGB(18, 22, 26), f_h1, 1);
+            } else {
+                text(dc, W / 2, r.top + 9, MENU_TEXT[i], RGB(214, 220, 230), f_h1, 1);
+            }
+        }
+
+        text(dc, W / 2, H - 74, L"↑ ↓ 选择      Enter 确定      Esc 继续游戏",
+             RGB(150, 158, 172), f_small, 1);
+        text(dc, W / 2, H - 50, L"也可以直接用鼠标点选",
+             RGB(120, 128, 142), f_small, 1);
     } else if (w->state == ST_WIN) {
-        text(dc, W / 2, H / 2 - 96, L"逃 出 地 牢", RGB(150, 240, 180), f_title, 1);
+        text(dc, W / 2, H / 2 - 110, L"逃 出 地 牢", RGB(150, 240, 180), f_title, 1);
+        text(dc, W / 2, H / 2 - 58, L"五关全部通过", RGB(180, 210, 190), f_ui, 1);
+
         swprintf(buf, 128, L"最终得分   %d", w->score);
-        text(dc, W / 2, H / 2 - 24, buf, RGB(246, 248, 252), f_num, 1);
-        swprintf(buf, 128, L"用时 %.1f 秒    击杀 %d    命中率 %d%%",
+        text(dc, W / 2, H / 2 - 16, buf, RGB(246, 248, 252), f_num, 1);
+        swprintf(buf, 128, L"总用时 %.1f 秒    击杀 %d    命中率 %d%%",
                  w->time, w->kills, w->shots ? (w->hits * 100 / w->shots) : 0);
-        text(dc, W / 2, H / 2 + 16, buf, RGB(180, 188, 200), f_ui, 1);
-        text(dc, W / 2, H / 2 + 66, L"按 R 再来一次", RGB(150, 200, 170), f_h1, 1);
+        text(dc, W / 2, H / 2 + 24, buf, RGB(180, 188, 200), f_ui, 1);
+        text(dc, W / 2, H / 2 + 74, L"按 R 再玩一次", RGB(150, 200, 170), f_h1, 1);
+        text(dc, W / 2, H / 2 + 108, L"Esc 打开菜单（可退出游戏）", RGB(140, 148, 162), f_small, 1);
     } else if (w->state == ST_DEAD) {
-        text(dc, W / 2, H / 2 - 76, L"你 被 吞 噬 了", RGB(236, 110, 100), f_title, 1);
+        text(dc, W / 2, H / 2 - 96, L"你 被 吞 噬 了", RGB(236, 110, 100), f_title, 1);
         swprintf(buf, 128, L"得分 %d    击杀 %d", w->score, w->kills);
-        text(dc, W / 2, H / 2 - 8, buf, RGB(230, 234, 240), f_num, 1);
-        text(dc, W / 2, H / 2 + 52, L"按 R 重新开始", RGB(150, 200, 170), f_h1, 1);
+        text(dc, W / 2, H / 2 - 28, buf, RGB(230, 234, 240), f_num, 1);
+        text(dc, W / 2, H / 2 + 28, L"按 R 从本关重试", RGB(150, 200, 170), f_h1, 1);
+        text(dc, W / 2, H / 2 + 62, L"Esc 打开菜单（可退出游戏）", RGB(140, 148, 162), f_small, 1);
     }
 }
 
@@ -295,8 +401,9 @@ static void compose(void)
 
     upscale();
 
-    /* 开始界面不画血条和小地图，画面更干净 */
-    if (g_w.state != ST_READY) draw_hud(g_memdc, &g_w, WIN_W, WIN_H);
+    /* 开始界面与暂停菜单只留覆盖层文字，HUD 收起来更干净 */
+    if (g_w.state == ST_PLAY || g_w.state == ST_DEAD || g_w.state == ST_WIN)
+        draw_hud(g_memdc, &g_w, WIN_W, WIN_H);
     overlay(g_memdc, &g_w, WIN_W, WIN_H);
 }
 
@@ -340,6 +447,8 @@ static void tick(void)
 static void capture_mouse(HWND hwnd)
 {
     RECT rc;
+
+    if (!hwnd) return;
     GetClientRect(hwnd, &rc);
     g_center.x = rc.right / 2;
     g_center.y = rc.bottom / 2;
@@ -359,6 +468,21 @@ static void release_mouse(void)
     g_mouse_down = 0;
 }
 
+static void quit_game(void)
+{
+    release_mouse();
+    if (g_hwnd) DestroyWindow(g_hwnd);   /* WM_DESTROY 里 PostQuitMessage */
+}
+
+static void open_menu(void)
+{
+    release_mouse();                     /* 先放开指针，才能点菜单和关闭按钮 */
+    g_menu_sel = 0;
+    g_w.state  = ST_PAUSE;
+    memset(g_keys, 0, sizeof(g_keys));
+    g_mouse_down = 0;
+}
+
 /* ---------------- 窗口过程 ---------------- */
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -370,19 +494,32 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_KEYDOWN:
         if (wp < 256) g_keys[wp] = 1;
-        if (!(lp & (1 << 30))) {                 /* 忽略系统自动重复 */
-            if (wp == VK_ESCAPE) {
-                release_mouse();
-            } else if (wp == 'P') {
-                if (g_w.state == ST_PLAY)       g_w.state = ST_PAUSE;
-                else if (g_w.state == ST_PAUSE) { g_w.state = ST_PLAY; g_last_time = now_sec(); }
-            } else if (wp == 'R') {
+
+        if (lp & (1 << 30)) return 0;            /* 忽略系统自动重复 */
+
+        if (g_w.state == ST_PAUSE) {
+            if (wp == VK_UP || wp == 'W')        menu_move(-1);
+            else if (wp == VK_DOWN || wp == 'S') menu_move(1);
+            else if (wp == VK_RETURN || wp == VK_SPACE) menu_choose(g_menu_sel);
+            else if (wp == VK_ESCAPE)                 menu_choose(0);
+            else if (wp == 'Q')                       quit_game();
+            return 0;
+        }
+
+        if (wp == VK_ESCAPE) {                   /* 任何时候都能叫出菜单 */
+            open_menu();
+        } else if (wp == 'P') {
+            if (g_w.state == ST_PLAY) open_menu();
+        } else if (wp == 'R') {
+            if (g_w.state == ST_DEAD) retry_level();     /* 死了从本关重试 */
+            else {
                 world_restart(&g_w);
-                g_last_time = now_sec();
-            } else if (wp == VK_SPACE && g_w.state == ST_READY) {
                 g_w.state = ST_PLAY;
                 g_last_time = now_sec();
             }
+        } else if (wp == VK_SPACE && g_w.state == ST_READY) {
+            g_w.state = ST_PLAY;
+            g_last_time = now_sec();
         }
         return 0;
 
@@ -391,6 +528,23 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_LBUTTONDOWN:
+        if (g_w.state == ST_PAUSE) {             /* 鼠标点菜单 */
+            int i;
+            for (i = 0; i < MENU_N; i++) {
+                RECT r;
+                POINT p;
+                p.x = GET_X_LPARAM(lp);
+                p.y = GET_Y_LPARAM(lp);
+                menu_rect(i, WIN_W, WIN_H, &r);
+                if (PtInRect(&r, p)) {
+                    g_menu_sel = i;
+                    menu_choose(i);
+                    return 0;
+                }
+            }
+            return 0;
+        }
+
         if (!g_captured) {
             capture_mouse(hwnd);
             if (g_w.state == ST_READY) {
@@ -418,6 +572,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_KILLFOCUS:
         memset(g_keys, 0, sizeof(g_keys));
         g_mouse_down = 0;
+        /* 切出去就自动暂停，免得回来时已经被打死了 */
+        if (g_w.state == ST_PLAY) open_menu();
+        return 0;
+
+    case WM_CLOSE:
+        release_mouse();
+        DestroyWindow(hwnd);
         return 0;
 
     case WM_DESTROY:
@@ -465,6 +626,8 @@ static void make_gdi(void)
     br_bar_hp = CreateSolidBrush(RGB(206, 68, 58));
     br_bar_ammo = CreateSolidBrush(RGB(90, 140, 220));
     br_shadow = CreateSolidBrush(RGB(8, 8, 12));
+    br_sel    = CreateSolidBrush(RGB(150, 226, 180));
+    br_boss   = CreateSolidBrush(RGB(178, 92, 206));
 
     f_title = mkfont(46, FW_BOLD,   L"Microsoft YaHei UI");
     f_h1    = mkfont(22, FW_BOLD,   L"Microsoft YaHei UI");
@@ -476,29 +639,90 @@ static void make_gdi(void)
 
 /* ---------------- 无窗口截图模式 ---------------- */
 
-/* mode: 0 游戏中  1 开火瞬间  2 开始界面 */
-static int shot_mode(const char *out, double px, double py, double pa_deg, int mode)
+/* mode: 0 游戏中  1 开火瞬间  2 开始界面  3 暂停菜单 */
+static int shot_mode(const char *out, int level, int mode)
 {
     int i;
     input_t in;
 
     world_init(&g_w);
+    world_start_level(&g_w, level);
     g_w.state = ST_PLAY;
-    if (px > 0.0) {
-        g_w.px = px;
-        g_w.py = py;
-        g_w.pa = pa_deg * 3.14159265358979 / 180.0;
-    }
 
-    /* 先跑几十帧把动画相位、敌我距离跑到自然状态 */
+    /* 先跑几十帧把动画相位、敌我位置跑到自然状态 */
     memset(&in, 0, sizeof(in));
     for (i = 0; i < 40; i++) world_update(&g_w, &in, 1.0 / 60.0);
 
-    if (mode == 1) {                  /* 停在开火那一瞬 */
+    if (mode == 2) {
+        g_w.state = ST_READY;                 /* 标题界面：保持出生点视角 */
+    } else if (mode == 3) {
+        g_w.state = ST_PAUSE;                 /* 暂停菜单 */
+        g_menu_sel = 0;
+    } else {
+        /* 走完帧数之后再取景，保证这一刻确实看得见怪 */
+        const ent_t *target = NULL;
+        double bd = 1e9;
+        int k, a;
+
+        for (k = 0; k < g_w.ent_n; k++) {      /* 有 Boss 优先拍 Boss */
+            const ent_t *e = &g_w.ents[k];
+            double dx, dy;
+            if (!e->active || e->type != ENT_ENEMY || !e->big) continue;
+            dx = e->x - g_w.px;
+            dy = e->y - g_w.py;
+            if (dx * dx + dy * dy < bd) { bd = dx * dx + dy * dy; target = e; }
+        }
+        if (!target) {
+            for (k = 0; k < g_w.ent_n; k++) {
+                const ent_t *e = &g_w.ents[k];
+                double dx, dy;
+                if (!e->active || e->type != ENT_ENEMY) continue;
+                dx = e->x - g_w.px;
+                dy = e->y - g_w.py;
+                if (dx * dx + dy * dy < bd) { bd = dx * dx + dy * dy; target = e; }
+            }
+        }
+
+        if (target) {
+            double dist  = target->big ? 7.4 : 5.0;
+            double clears[3] = { 0.7, 0.45, 0.0 };
+            int ci, placed = 0;
+
+            /* 先找宽敞的站位，找不到就逐步放宽要求 */
+            for (ci = 0; ci < 3 && !placed; ci++) {
+                double cl = clears[ci];
+
+                for (a = 0; a < 32; a++) {
+                    double ang = a * 6.283185307 / 32.0;
+                    double cx  = target->x - cos(ang) * dist;
+                    double cy  = target->y - sin(ang) * dist;
+
+                    if (!world_can_stand(&g_w, cx, cy)) continue;
+                    if (cl > 0.0 &&
+                        (!world_can_stand(&g_w, cx - cl, cy) ||
+                         !world_can_stand(&g_w, cx + cl, cy) ||
+                         !world_can_stand(&g_w, cx, cy - cl) ||
+                         !world_can_stand(&g_w, cx, cy + cl))) continue;
+                    if (!world_los(&g_w, cx, cy, target->x, target->y)) continue;
+
+                    g_w.px = cx;
+                    g_w.py = cy;
+                    g_w.pa = atan2(target->y - cy, target->x - cx);
+                    placed = 1;
+                    break;
+                }
+            }
+
+            (void)placed;
+            /* 找不到合适机位就站在原地，至少把镜头对准它 */
+            if (!placed)
+                g_w.pa = atan2(target->y - g_w.py, target->x - g_w.px);
+        }
+    }
+
+    if (mode == 1) {                          /* 停在开火那一瞬 */
         in.shoot = 1;
         world_update(&g_w, &in, 1.0 / 60.0);
-    } else if (mode == 2) {           /* 开始界面 */
-        g_w.state = ST_READY;
     }
 
     render_frame(&g_fb, &g_w);
@@ -514,7 +738,7 @@ static int shot_mode(const char *out, double px, double py, double pa_deg, int m
             return 1;
         }
     }
-    printf("saved %s  (%dx%d)\n", out, WIN_W, WIN_H);
+    printf("saved %s  (level %d)\n", out, level);
     return 0;
 }
 
@@ -541,20 +765,20 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     if (make_canvas() != 0) return 1;
     make_gdi();
 
-    /* --shot 出图 out.bmp [x y 角度] [fire]：无窗口渲染一帧并存盘 */
+    /* --shot 出图 out.bmp [关卡 1-5] [fire|ready]：无窗口渲染一帧并存盘 */
     if (argv && argc >= 3 && wcscmp(argv[1], L"--shot") == 0) {
-        char   path[512];
-        double px   = (argc > 3) ? _wtof(argv[3]) : 0.0;
-        double py   = (argc > 4) ? _wtof(argv[4]) : 0.0;
-        double pa   = (argc > 5) ? _wtof(argv[5]) : 0.0;
-        int    mode = 0;
-        if (argc > 6) {
-            if (wcscmp(argv[6], L"fire")  == 0) mode = 1;
-            if (wcscmp(argv[6], L"ready") == 0) mode = 2;
+        char path[512];
+        int  level = (argc > 3) ? _wtoi(argv[3]) : 1;
+        int  mode  = 0;
+
+        if (argc > 4) {
+            if (wcscmp(argv[4], L"fire")  == 0) mode = 1;
+            if (wcscmp(argv[4], L"ready") == 0) mode = 2;
+            if (wcscmp(argv[4], L"menu")  == 0) mode = 3;
         }
 
         WideCharToMultiByte(CP_ACP, 0, argv[2], -1, path, sizeof(path), NULL, NULL);
-        return shot_mode(path, px, py, pa, mode);
+        return shot_mode(path, level, mode);
     }
 
     /* ---- 正常窗口模式 ---- */
@@ -585,6 +809,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 
     g_last_time = now_sec();
     SetTimer(g_hwnd, 1, 16, NULL);
+
 
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
