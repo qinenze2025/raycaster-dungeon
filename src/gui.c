@@ -106,13 +106,6 @@ static void to_wide(const char *utf8, wchar_t *out, int n)
     MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out, n);
 }
 
-/* 半透明遮罩：隔行填黑，视觉上约等于 50% 变暗，不需要 AlphaBlend */
-static void darken(HDC dc, int W, int H, int strength)
-{
-    int y;
-    for (y = 0; y < H; y += strength) box(dc, 0, y, W, 1, br_shadow);
-}
-
 /* ---------------- HUD ---------------- */
 
 static void draw_minimap(HDC dc, const world_t *w, int x, int y, int cell)
@@ -247,8 +240,6 @@ static void overlay(HDC dc, const world_t *w, int W, int H)
 
     if (w->state == ST_PLAY) return;
 
-    darken(dc, W, H, 2);
-
     if (w->state == ST_READY) {
         text(dc, W / 2, H / 2 - 116, L"地 牢 逃 逸", RGB(246, 248, 252), f_title, 1);
         text(dc, W / 2, H / 2 - 74, L"纯 C 手写光线投射 · 无引擎 · 无贴图资源",
@@ -299,8 +290,13 @@ static void upscale(void)
 
 static void compose(void)
 {
+    /* 非游戏状态把 3D 层压暗，HUD 与覆盖层文字仍然清晰 */
+    if (g_w.state != ST_PLAY) fb_tint(&g_fb, fb_rgb(0, 0, 0), 158);
+
     upscale();
-    draw_hud(g_memdc, &g_w, WIN_W, WIN_H);
+
+    /* 开始界面不画血条和小地图，画面更干净 */
+    if (g_w.state != ST_READY) draw_hud(g_memdc, &g_w, WIN_W, WIN_H);
     overlay(g_memdc, &g_w, WIN_W, WIN_H);
 }
 
@@ -480,7 +476,8 @@ static void make_gdi(void)
 
 /* ---------------- 无窗口截图模式 ---------------- */
 
-static int shot_mode(const char *out, double px, double py, double pa_deg, int fire)
+/* mode: 0 游戏中  1 开火瞬间  2 开始界面 */
+static int shot_mode(const char *out, double px, double py, double pa_deg, int mode)
 {
     int i;
     input_t in;
@@ -497,9 +494,11 @@ static int shot_mode(const char *out, double px, double py, double pa_deg, int f
     memset(&in, 0, sizeof(in));
     for (i = 0; i < 40; i++) world_update(&g_w, &in, 1.0 / 60.0);
 
-    if (fire) {                       /* 让截图停在开火那一瞬 */
+    if (mode == 1) {                  /* 停在开火那一瞬 */
         in.shoot = 1;
         world_update(&g_w, &in, 1.0 / 60.0);
+    } else if (mode == 2) {           /* 开始界面 */
+        g_w.state = ST_READY;
     }
 
     render_frame(&g_fb, &g_w);
@@ -548,10 +547,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         double px   = (argc > 3) ? _wtof(argv[3]) : 0.0;
         double py   = (argc > 4) ? _wtof(argv[4]) : 0.0;
         double pa   = (argc > 5) ? _wtof(argv[5]) : 0.0;
-        int    fire = (argc > 6) && wcscmp(argv[6], L"fire") == 0;
+        int    mode = 0;
+        if (argc > 6) {
+            if (wcscmp(argv[6], L"fire")  == 0) mode = 1;
+            if (wcscmp(argv[6], L"ready") == 0) mode = 2;
+        }
 
         WideCharToMultiByte(CP_ACP, 0, argv[2], -1, path, sizeof(path), NULL, NULL);
-        return shot_mode(path, px, py, pa, fire);
+        return shot_mode(path, px, py, pa, mode);
     }
 
     /* ---- 正常窗口模式 ---- */

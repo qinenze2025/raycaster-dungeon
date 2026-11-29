@@ -55,7 +55,13 @@ cmake -B build && cmake --build build
 
 **目标**：清除全部 6 只史莱姆，走进绿色传送门逃出地牢。金币加分，药水回血，弹药箱补子弹。
 
+![开始界面](docs/start.png)
+
+*启动后的标题界面。背景是实时渲染的 3D 场景，不是静态图片。*
+
 ![交火瞬间](docs/combat.png)
+
+*开火瞬间：枪口火光、后坐位移、被打中的史莱姆闪白，弹药数从 30 变成 29。*
 
 ---
 
@@ -132,6 +138,7 @@ raycaster-dungeon/
 │   └── gui.c              Win32 窗口、输入、HUD、小地图、--shot 截图模式
 ├── docs/
 │   ├── screenshot.png     实际运行截图
+│   ├── start.png          标题界面
 │   └── combat.png         开火瞬间
 ├── Makefile
 ├── CMakeLists.txt
