@@ -148,6 +148,22 @@ static void retry_level(void)
     memset(g_keys, 0, sizeof(g_keys));
 }
 
+/* 从第 ch 章（0..2）开头重新开一局。
+ * 三章背景完全不同，但正常玩法要从第 1 关一路打过去，
+ * 想直接看熔火矿脉或霜寂深渊，就在标题界面按 1 / 2 / 3。 */
+static void start_chapter(int ch)
+{
+    if (ch < 0) ch = 0;
+    if (ch >= CHAPTER_MAX) ch = CHAPTER_MAX - 1;
+
+    world_init(&g_w);                                  /* 分数、生命、弹药全部重置 */
+    world_start_level(&g_w, ch * LEVELS_PER_CHAPTER + 1);
+    g_w.state = ST_PLAY;
+    g_last_time = now_sec();
+    memset(g_keys, 0, sizeof(g_keys));
+    capture_mouse(g_hwnd);
+}
+
 static void menu_move(int d)
 {
     g_menu_sel = (g_menu_sel + d + MENU_N) % MENU_N;
@@ -336,7 +352,9 @@ static void overlay(HDC dc, const world_t *w, int W, int H)
         text(dc, W / 2, H / 2 + 96, buf, RGB(250, 210, 120), f_ui, 1);
         text(dc, W / 2, H / 2 + 122, L"三章共 15 关，每章尽头守着一只 Boss",
              RGB(180, 188, 200), f_small, 1);
-        text(dc, W / 2, H / 2 + 160, L"点击窗口开始", RGB(150, 200, 170), f_h1, 1);
+        text(dc, W / 2, H / 2 + 152, L"1 / 2 / 3   直接跳到第一 / 二 / 三章",
+             RGB(150, 200, 170), f_ui, 1);
+        text(dc, W / 2, H / 2 + 184, L"点击窗口开始", RGB(150, 200, 170), f_h1, 1);
     } else if (w->state == ST_PAUSE) {
         int i;
 
@@ -512,6 +530,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             open_menu();
         } else if (wp == 'P') {
             if (g_w.state == ST_PLAY) open_menu();
+        } else if (g_w.state == ST_READY && wp >= '1' && wp <= '3') {
+            start_chapter((int)(wp - '1'));      /* 标题界面按 1/2/3 直接跳章 */
+        } else if (g_w.state == ST_READY && wp >= VK_NUMPAD1 && wp <= VK_NUMPAD3) {
+            start_chapter((int)(wp - VK_NUMPAD1));
         } else if (wp == 'R') {
             if (g_w.state == ST_DEAD) retry_level();     /* 死了从本关重试 */
             else {
