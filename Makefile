@@ -1,7 +1,7 @@
 CC      = gcc
 CFLAGS  = -std=c11 -O2 -Wall -Wextra -pedantic
-SRC     = src/gui.c src/render.c src/world.c src/tex.c src/fb.c
-HDR     = src/fb.h src/tex.h src/render.h src/world.h
+SRC     = src/gui.c src/render.c src/world.c src/level.c src/tex.c src/fb.c
+HDR     = src/fb.h src/tex.h src/render.h src/world.h src/level.h
 LIBS    = -lgdi32 -luser32 -lshell32 -lm
 
 all: dungeon.exe

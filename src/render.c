@@ -268,6 +268,7 @@ static void draw_sprites(fb_t *fb, const world_t *w, const cam_t *c)
         if (ty <= 0.18) continue;
 
         spr_size(e->type, &size, &hover);
+        if (e->type == ENT_ENEMY) size *= e->scale;   /* Boss 更大一圈 */
         tex = g_tex_spr[spr_of_ent(e->type)];
 
         unit   = H / ty;                    /* 1 世界单位在屏幕上多高 */
@@ -334,6 +335,17 @@ static void draw_sprites(fb_t *fb, const world_t *w, const cam_t *c)
                 col = tex[texY * TEX + texX];
                 if (!col) continue;                        /* 透明像素 */
                 col = shade(col, lvl);
+
+                /* Boss 染成暗紫，和普通史莱姆一眼能分开 */
+                if (e->big) {
+                    int r = (int)((col >> 16) & 0xff);
+                    int g = (int)((col >> 8) & 0xff);
+                    int b = (int)(col & 0xff);
+                    r = r * 3 / 4 + 46;
+                    g = g / 3;
+                    b = b * 2 / 3 + 54;
+                    col = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+                }
 
                 /* 受击闪白 */
                 if (e->hurt > 0.0) {

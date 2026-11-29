@@ -1,45 +1,9 @@
 #include "world.h"
+#include "level.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-
-/*
- * 地牢地图（24x24）
- *
- *   #  石墙      B  砖墙      M  苔藓墙      D  封死的木门（仍是墙）
- *   .  地面      X  出口      P  出生点
- *   e  敌人      c  金币      h  药水        a  弹药
- *
- * 这张图是用脚本随机生成房间与走廊、再用 BFS 验证过连通性的，
- * 保证从出生点一定能走到出口和每一个实体。
- */
-static const char *MAP[MAP_H] = {
-    "########################",   /*  0 */
-    "#ac.....BB.......D.....#",   /*  1 */
-    "#.......BB.......#.....#",   /*  2 */
-    "#...............c#.....#",   /*  3 */
-    "#...................X..#",   /*  4 */
-    "#.......##.c...e.......#",   /*  5 */
-    "#...c...####B..BBB.....#",   /*  6 */
-    "#BB..BBB####B..BBB.....#",   /*  7 */
-    "#BB..BBBBBBB#..#BBBBBBB#",   /*  8 */
-    "#......##...ee..########",   /*  9 */
-    "#......##.......D..e...#",   /* 10 */
-    "#c.....##..D.D..#a.....#",   /* 11 */
-    "#.h....B#.......B......#",   /* 12 */
-    "#....c.B#..D.#.........#",   /* 13 */
-    "#......B#..............#",   /* 14 */
-    "#MMMBBBB#.......B......#",   /* 15 */
-    "#MMMBBBB####..MDM......#",   /* 16 */
-    "#.........##...........#",   /* 17 */
-    "#.....c...##.e..e..D.#.#",   /* 18 */
-    "#......................#",   /* 19 */
-    "#.P....c......h........#",   /* 20 */
-    "#.........BB...........#",   /* 21 */
-    "####MMMMBBBB####MMMMMMM#",   /* 22 */
-    "########################"    /* 23 */
-};
 
 #define PLAYER_RADIUS 0.26
 
@@ -92,10 +56,12 @@ void world_say(world_t *w, const char *text)
 
 /* ---------------- 构建 ---------------- */
 
-static int add_ent(world_t *w, int type, double x, double y)
+int world_add_ent(world_t *w, int type, double x, double y)
 {
     ent_t *e;
+
     if (w->ent_n >= MAX_ENT) return -1;
+
     e = &w->ents[w->ent_n++];
     memset(e, 0, sizeof(*e));
     e->active = 1;
@@ -103,49 +69,51 @@ static int add_ent(world_t *w, int type, double x, double y)
     e->x = x;
     e->y = y;
     e->hp = 100.0;
+    e->speed = 1.55;
+    e->dmg   = 12.0;
+    e->scale = 1.0;
+
     if (type == ENT_ENEMY) w->enemies_left++;
     return 0;
 }
 
+void world_start_level(world_t *w, int level)
+{
+    char buf[96];
+
+    if (level < 1) level = 1;
+    if (level > LEVEL_MAX) level = LEVEL_MAX;
+
+    w->level      = level;
+    w->level_name = level_def(level)->name;
+    w->level_time = 0.0;
+
+    w->muzzle = 0.0;
+    w->recoil = 0.0;
+    w->shake  = 0.0;
+    w->flash_red = 0.0;
+    w->flash_green = 0.0;
+
+    /* level_build 只重写地图与实体，玩家状态由调用方负责保留 */
+    level_build(w, level);
+
+    snprintf(buf, sizeof(buf), "%s", level_def(level)->hint);
+    world_say(w, buf);
+}
+
 void world_init(world_t *w)
 {
-    int x, y;
-
     memset(w, 0, sizeof(*w));
+
     w->hp_max   = 100.0;
     w->hp       = 100.0;
     w->ammo_max = 60;
     w->ammo     = 30;
     w->state    = ST_READY;
-    w->px = 2.5;
-    w->py = 20.5;
-    w->pa = 0.0;
 
-    for (y = 0; y < MAP_H; y++) {
-        for (x = 0; x < MAP_W; x++) {
-            char c = MAP[y][x];
-            int  t = 0;
-
-            switch (c) {
-            case '#': t = 1; break;
-            case 'B': t = 2; break;
-            case 'M': t = 3; break;
-            case 'D': t = 4; break;
-            case 'P': w->px = x + 0.5; w->py = y + 0.5; break;
-            case 'X':
-                w->exit_x = x + 0.5;
-                w->exit_y = y + 0.5;
-                add_ent(w, ENT_PORTAL, w->exit_x, w->exit_y);
-                break;
-            case 'e': add_ent(w, ENT_ENEMY,  x + 0.5, y + 0.5); break;
-            case 'c': add_ent(w, ENT_COIN,   x + 0.5, y + 0.5); break;
-            case 'h': add_ent(w, ENT_POTION, x + 0.5, y + 0.5); break;
-            case 'a': add_ent(w, ENT_AMMO,   x + 0.5, y + 0.5); break;
-            default: break;
-            }
-            w->map[y][x] = t;
-        }
-    }
+    world_start_level(w, 1);
+    w->state = ST_READY;
+    world_say(w, level_def(1)->hint);
 }
 
 void world_restart(world_t *w)
@@ -203,13 +171,25 @@ static void do_shoot(world_t *w)
     best->hurt = 0.18;
     w->hits++;
 
+    if (best->big) {
+        w->boss_hp = best->hp > 0.0 ? best->hp : 0.0;
+    }
+
     if (best->hp <= 0.0) {
         best->dying = 0.001;
         best->hp    = 0.0;
         w->kills++;
         w->enemies_left--;
-        w->score += 250;
-        world_say(w, "击杀 +250");
+
+        if (best->big) {
+            w->boss_alive = 0;
+            w->boss_hp    = 0.0;
+            w->score += 1500;
+            world_say(w, "深渊之主倒下了 · +1500");
+        } else {
+            w->score += 250;
+            world_say(w, "击杀 +250");
+        }
     }
 }
 
@@ -231,6 +211,8 @@ void world_update(world_t *w, const input_t *in, double dt)
     if (w->flash_green > 0.0) w->flash_green -= dt * 2.2;
 
     if (w->state != ST_PLAY) return;
+
+    w->level_time += dt;
 
     dirX = cos(w->pa);
     dirY = sin(w->pa);
@@ -283,13 +265,13 @@ void world_update(world_t *w, const input_t *in, double dt)
         if (d < 8.5 && world_los(w, e->x, e->y, w->px, w->py)) {
             /* 看见玩家就扑过来 */
             if (d > 0.62) {
-                double step = 1.55 * dt;
+                double step = e->speed * dt;
                 double nx = e->x + dx / d * step;
                 double ny = e->y + dy / d * step;
                 if (world_can_stand(w, nx, e->y)) e->x = nx;
                 if (world_can_stand(w, e->x, ny)) e->y = ny;
             } else if (e->cool <= 0.0) {
-                w->hp -= 12.0;
+                w->hp -= e->dmg;
                 w->flash_red = 0.45;
                 w->shake = 1.0;
                 e->cool = 0.75;
@@ -333,10 +315,23 @@ void world_update(world_t *w, const input_t *in, double dt)
             w->pickups++;
             w->flash_green = 0.22;
             world_say(w, "弹药 +12");
-        } else if (e->type == ENT_PORTAL && d < 0.75) {
+        } else if (e->type == ENT_PORTAL && d < 0.85) {
             if (w->enemies_left <= 0) {
+                if (w->level < LEVEL_MAX) {
+                    /* 过关：回一点血、补一点弹药，进入下一关 */
+                    w->score += 400 + w->level * 100;
+                    w->hp += 30.0;
+                    if (w->hp > w->hp_max) w->hp = w->hp_max;
+                    w->ammo += 18;
+                    if (w->ammo > w->ammo_max) w->ammo = w->ammo_max;
+                    w->flash_green = 0.5;
+
+                    world_start_level(w, w->level + 1);
+                    return;          /* 实体数组已经换新，不能再碰旧的 */
+                }
+
                 w->state = ST_WIN;
-                w->score += 500 + (int)(w->time * 10.0);
+                w->score += 1000 + (int)(w->time * 10.0);
             } else if (w->msg_t <= 0.0) {
                 char buf[96];
                 snprintf(buf, sizeof(buf), "传送门被封印：还剩 %d 个敌人", w->enemies_left);

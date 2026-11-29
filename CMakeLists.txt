@@ -13,6 +13,7 @@ endif()
 set(CORE_SRC
     src/render.c
     src/world.c
+    src/level.c
     src/tex.c
     src/fb.c
 )
