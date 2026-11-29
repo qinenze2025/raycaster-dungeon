@@ -56,6 +56,11 @@ static double   g_last_time;
 static int      g_menu_sel;
 #define MENU_N 3
 
+/* 全屏（F11）：记下切之前的样子，退出全屏时原样还原 */
+static int      g_full;
+static LONG     g_saved_style;
+static WINDOWPLACEMENT g_saved_wp;
+
 /* 缓存画刷，避免每帧创建几百个 GDI 对象 */
 static HBRUSH   br_wall, br_floor, br_player, br_enemy, br_exit;
 static HBRUSH   br_bar_bg, br_bar_hp, br_bar_ammo, br_shadow;
@@ -346,15 +351,17 @@ static void overlay(HDC dc, const world_t *w, int W, int H)
         text(dc, W / 2, H / 2 + 20, L"鼠标左键  开火", RGB(230, 234, 240), f_ui, 1);
         text(dc, W / 2, H / 2 + 50, L"Shift  奔跑      R  重新开始      Esc  菜单 / 退出",
              RGB(230, 234, 240), f_ui, 1);
+        text(dc, W / 2, H / 2 + 78, L"F11  全屏（窗口拉多大画面就铺多大，不变形）",
+             RGB(196, 204, 216), f_small, 1);
 
         to_wide(level_chapter_name(level_chapter_of(w->level)), chname, 64);
         swprintf(buf, 128, L"%ls   第 %d 关", chname, w->level);
-        text(dc, W / 2, H / 2 + 96, buf, RGB(250, 210, 120), f_ui, 1);
-        text(dc, W / 2, H / 2 + 122, L"三章共 15 关，每章尽头守着一只 Boss",
+        text(dc, W / 2, H / 2 + 108, buf, RGB(250, 210, 120), f_ui, 1);
+        text(dc, W / 2, H / 2 + 132, L"三章共 15 关，每章尽头守着一只 Boss",
              RGB(180, 188, 200), f_small, 1);
-        text(dc, W / 2, H / 2 + 152, L"1 / 2 / 3   直接跳到第一 / 二 / 三章",
+        text(dc, W / 2, H / 2 + 160, L"1 / 2 / 3   直接跳到第一 / 二 / 三章",
              RGB(150, 200, 170), f_ui, 1);
-        text(dc, W / 2, H / 2 + 184, L"点击窗口开始", RGB(150, 200, 170), f_h1, 1);
+        text(dc, W / 2, H / 2 + 190, L"点击窗口开始", RGB(150, 200, 170), f_h1, 1);
     } else if (w->state == ST_PAUSE) {
         int i;
 
@@ -427,11 +434,90 @@ static void compose(void)
     overlay(g_memdc, &g_w, WIN_W, WIN_H);
 }
 
+/* 计算画布在窗口里的摆放：等比缩放、居中。
+ * 窗口偏窄就宽度顶满、上下留边；偏扁就高度顶满、左右留边。
+ * present() 和鼠标点击换算共用这一份，两处的坐标才一定对得上 */
+static void layout(int *cw, int *ch, int *dw, int *dh, int *dx, int *dy)
+{
+    if (*cw * WIN_H <= *ch * WIN_W) {
+        *dw = *cw;
+        *dh = *cw * WIN_H / WIN_W;
+    } else {
+        *dh = *ch;
+        *dw = *ch * WIN_W / WIN_H;
+    }
+    if (*dw < 1) *dw = 1;
+    if (*dh < 1) *dh = 1;
+    *dx = (*cw - *dw) / 2;
+    *dy = (*ch - *dh) / 2;
+}
+
+/* 窗口客户区坐标 → 960x600 画布坐标。窗口放大以后，
+   菜单按钮的位置也跟着放大，点击必须换算回来才点得中 */
+static void client_to_canvas(int *x, int *y)
+{
+    RECT cr;
+    int cw, ch, dw, dh, dx, dy;
+
+    GetClientRect(g_hwnd, &cr);
+    cw = cr.right;
+    ch = cr.bottom;
+    if (cw <= 0 || ch <= 0) return;
+
+    layout(&cw, &ch, &dw, &dh, &dx, &dy);
+
+    *x = (*x - dx) * WIN_W / dw;
+    *y = (*y - dy) * WIN_H / dh;
+    if (*x < 0) *x = 0;
+    if (*y < 0) *y = 0;
+    if (*x > WIN_W - 1) *x = WIN_W - 1;
+    if (*y > WIN_H - 1) *y = WIN_H - 1;
+}
+
 static void present(void)
 {
-    HDC dc = GetDC(g_hwnd);
+    int cw, ch, dw, dh, dx, dy;
+    HDC dc;
+    RECT cr;
+
+    GetClientRect(g_hwnd, &cr);
+    cw = cr.right;
+    ch = cr.bottom;
+    if (cw <= 0 || ch <= 0) return;
+    if (IsIconic(g_hwnd)) return;        /* 最小化了就别白算这一帧 */
+
     compose();
-    BitBlt(dc, 0, 0, WIN_W, WIN_H, g_memdc, 0, 0, SRCCOPY);
+
+    /* 960x600 的画布等比铺到窗口里，居中，剩下的边补黑。
+       窗口拉多大画面就铺多大，不会再缩在左上角 */
+    layout(&cw, &ch, &dw, &dh, &dx, &dy);
+
+    dc = GetDC(g_hwnd);
+
+    /* 先刷留边，否则上一帧的画面会残在黑边里 */
+    if (dx > 0) {
+        PatBlt(dc, 0, 0, dx, ch, BLACKNESS);
+        PatBlt(dc, dx + dw, 0, cw - dx - dw, ch, BLACKNESS);
+    }
+    if (dy > 0) {
+        PatBlt(dc, 0, 0, cw, dy, BLACKNESS);
+        PatBlt(dc, 0, dy + dh, cw, ch - dy - dh, BLACKNESS);
+    }
+
+    if (dw == WIN_W && dh == WIN_H) {
+        BitBlt(dc, dx, dy, WIN_W, WIN_H, g_memdc, 0, 0, SRCCOPY);
+    } else {
+        /* 整数倍放大保留像素棱角，非整数倍用 HALFTONE 平滑，
+           否则放大后满屏都是台阶状的色块 */
+        if (dw % WIN_W == 0 && dh % WIN_H == 0) {
+            SetStretchBltMode(dc, COLORONCOLOR);
+        } else {
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, NULL);
+        }
+        StretchBlt(dc, dx, dy, dw, dh, g_memdc, 0, 0, WIN_W, WIN_H, SRCCOPY);
+    }
+
     ReleaseDC(g_hwnd, dc);
 }
 
@@ -503,6 +589,44 @@ static void open_menu(void)
     g_mouse_down = 0;
 }
 
+/* F11：窗口全屏 / 还原。占满整个屏幕并去掉标题栏，
+   画面由 present() 等比铺开，两侧该留的黑边照旧留着，不变形 */
+static void toggle_fullscreen(void)
+{
+    if (!g_full) {
+        HMONITOR mon = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi;
+
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(mon, &mi)) return;
+
+        g_saved_wp.length = sizeof(g_saved_wp);
+        GetWindowPlacement(g_hwnd, &g_saved_wp);
+        g_saved_style = GetWindowLongW(g_hwnd, GWL_STYLE);
+
+        SetWindowLongW(g_hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(g_hwnd, HWND_TOP,
+                     mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+        g_full = 1;
+    } else {
+        SetWindowLongW(g_hwnd, GWL_STYLE, g_saved_style);
+        SetWindowPlacement(g_hwnd, &g_saved_wp);
+        SetWindowPos(g_hwnd, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+        g_full = 0;
+    }
+
+    /* 指针要按新的窗口大小重新居中，否则一转视角就偏 */
+    if (g_captured) {
+        release_mouse();
+        capture_mouse(g_hwnd);
+    }
+}
+
 /* ---------------- 窗口过程 ---------------- */
 
 static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -512,10 +636,28 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         tick();
         return 0;
 
+    case WM_SIZE:
+        /* 窗口大小一变，锁定的指针要重新回到画面正中，
+           否则鼠标一转视角就会越跑越偏 */
+        if (g_captured && wp != SIZE_MINIMIZED) {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            g_center.x = rc.right / 2;
+            g_center.y = rc.bottom / 2;
+            ClientToScreen(hwnd, &g_center);
+            SetCursorPos(g_center.x, g_center.y);
+        }
+        return 0;
+
     case WM_KEYDOWN:
         if (wp < 256) g_keys[wp] = 1;
 
         if (lp & (1 << 30)) return 0;            /* 忽略系统自动重复 */
+
+        if (wp == VK_F11) {                      /* 全屏切换，暂停时也能用 */
+            toggle_fullscreen();
+            return 0;
+        }
 
         if (g_w.state == ST_PAUSE) {
             if (wp == VK_UP || wp == 'W')        menu_move(-1);
@@ -553,12 +695,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_LBUTTONDOWN:
         if (g_w.state == ST_PAUSE) {             /* 鼠标点菜单 */
-            int i;
+            int i, mx = GET_X_LPARAM(lp), my = GET_Y_LPARAM(lp);
+            client_to_canvas(&mx, &my);          /* 窗口可能被放大过，换算回画布坐标 */
             for (i = 0; i < MENU_N; i++) {
                 RECT r;
                 POINT p;
-                p.x = GET_X_LPARAM(lp);
-                p.y = GET_Y_LPARAM(lp);
+                p.x = mx;
+                p.y = my;
                 menu_rect(i, WIN_W, WIN_H, &r);
                 if (PtInRect(&r, p)) {
                     g_menu_sel = i;
@@ -897,6 +1040,10 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     (void)prev;
     (void)cmdline;
     (void)show;
+
+    /* 不声明 DPI 感知的话，Windows 会把整个窗口位图放大，
+       高缩放下画面发虚，鼠标坐标也会和画面对不上 */
+    SetProcessDPIAware();
 
     argv = CommandLineToArgvW(GetCommandLineW(), &argc);
 
