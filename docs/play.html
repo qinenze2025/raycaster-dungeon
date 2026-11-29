@@ -1,0 +1,1379 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>地牢逃逸 · 浏览器版（可直接玩）</title>
+<style>
+  html,body{
+    margin:0;height:100%;background:#080b10;color:#e8ecf3;overflow:hidden;
+    font-family:"Segoe UI","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
+  }
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  #cv{
+    display:block;background:#000;max-width:100vw;max-height:100vh;
+    width:auto;height:auto;aspect-ratio:960/600;
+    image-rendering:pixelated;image-rendering:crisp-edges;
+    box-shadow:0 0 70px rgba(0,0,0,.85);
+    cursor:crosshair;
+  }
+  #back{
+    position:fixed;left:14px;top:12px;z-index:9;
+    font-size:13px;color:#8fa2b8;text-decoration:none;
+    background:rgba(10,14,20,.6);border:1px solid #22303f;
+    padding:5px 12px;border-radius:8px;backdrop-filter:blur(4px);
+  }
+  #back:hover{color:#cfe0f0;border-color:#33465c}
+  @media (max-width:700px){ #back{font-size:12px;padding:4px 9px} }
+</style>
+</head>
+<body>
+<a id="back" href="index.html">← 返回介绍页</a>
+<div id="wrap"><canvas id="cv" width="960" height="600"></canvas></div>
+
+<script>
+/* 任何脚本错误直接显示在页面上，避免"打开就是黑屏"却不知道为什么 */
+window.addEventListener('error', function (e) {
+  var d = document.createElement('div');
+  d.style.cssText = 'position:fixed;left:0;top:0;right:0;z-index:99;background:#2a0d0d;color:#ff9d9d;' +
+    'font:13px/1.6 Consolas,monospace;padding:12px 16px;white-space:pre-wrap';
+  d.textContent = '脚本出错：' + e.message + '\n' + (e.filename || '') + ' 第 ' + e.lineno + ' 行';
+  document.body.appendChild(d);
+}, true);
+</script>
+
+<script>
+'use strict';
+
+/* =====================================================================
+   地牢逃逸 · 浏览器版
+   ---------------------------------------------------------------------
+   这是 C 原版（src/*.c）算法的 JavaScript 移植，用于让老师/评审
+   在 GitHub Pages 上点开链接就能直接玩，不需要下载 exe。
+
+   和 C 版完全一致的部分：
+     - DDA 光线投射（逐列求交、垂直距离修正鱼眼、逐列 z-buffer）
+     - 逐像素地面 / 天花板投射
+     - 程序化纹理（整数哈希 + 双线性值噪声 + 三倍频叠加），零图片素材
+     - 程序化关卡（3x3 房间网格 + L 形走廊 + 随机环路 + 主题材质）
+     - 敌人视线检测、接触伤害、射击判定共用同一套摄像机参数
+   ===================================================================== */
+
+/* ---------------- 基础常量 ---------------- */
+const RW = 480, RH = 300;      // 内部渲染分辨率（与 C 版一致）
+const CW = 960, CH = 600;      // 显示分辨率（2 倍）
+const TEX = 128, TSH = 7;      // 纹理边长与移位
+const MAPW = 24, MAPH = 24;
+const FOV = 0.72;              // 与 C 版 CAM_FOV 一致：约 72 度视场
+
+/* ---------------- 随机数（xorshift32，与 C 版同构） ---------------- */
+let RS = 12345;
+function srand(seed) {
+  RS = seed >>> 0;
+  if (RS === 0) RS = 12345;
+}
+function rnd() {
+  let x = RS;
+  x ^= x << 13; x >>>= 0;
+  x ^= x >>> 17;
+  x ^= x << 5;  x >>>= 0;
+  RS = x;
+  return x;
+}
+function ri(a, b) { return a + (rnd() % (b - a + 1)); }
+function rf() { return (rnd() & 0xffffff) / 0x1000000; }
+
+/* ---------------- 噪声 ---------------- */
+function ihash(x, y, s) {
+  let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263) + Math.imul(s | 0, 1274126177);
+  h = (h ^ (h >>> 13)) | 0;
+  h = Math.imul(h, 1274126177);
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h / 4294967296;
+}
+function vnoise(x, y, s) {
+  const x0 = Math.floor(x), y0 = Math.floor(y);
+  const fx = x - x0, fy = y - y0;
+  const u = fx * fx * (3 - 2 * fx);
+  const v = fy * fy * (3 - 2 * fy);
+  const a = ihash(x0, y0, s),     b = ihash(x0 + 1, y0, s);
+  const c = ihash(x0, y0 + 1, s), d = ihash(x0 + 1, y0 + 1, s);
+  return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
+}
+function fbm(x, y, f, s) {
+  let v = 0, amp = 0.5, tot = 0;
+  for (let i = 0; i < 3; i++) {
+    v += vnoise(x * f, y * f, s + i * 17) * amp;
+    tot += amp; f *= 2; amp *= 0.5;
+  }
+  return v / tot;
+}
+
+/* ---------------- 颜色 ---------------- */
+function cl(v) { return v < 0 ? 0 : v > 255 ? 255 : v | 0; }
+function C(r, g, b) { return ((0xff << 24) | (cl(b) << 16) | (cl(g) << 8) | cl(r)) >>> 0; }
+
+/* =====================================================================
+   程序化纹理：8 种墙体 + 3 套地板天花板 + 5 种精灵
+   ===================================================================== */
+const texWall = new Array(9);          // 1..8
+const texFloor = new Array(3);
+const texCeil  = new Array(3);
+let sprSlime = null, sprBoss = null, sprCoin = null, sprPotion = null, sprAmmo = null, sprPortal = null;
+
+function newTex() { return new Uint32Array(TEX * TEX); }
+
+/* --- 1 石墙 --- */
+function genStone(t, s) {
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const n = fbm(x, y, 0.055, s);
+    let v = 92 + (n * 54) | 0;
+    if ((x % 32) < 2 || (y % 32) < 2) v -= 36;
+    if (ihash(x, y, s + 5) > 0.972) v += 24;
+    t[y * TEX + x] = C(v + 6, v, v - 10);
+  }
+}
+/* --- 2 砖墙 --- */
+function genBrick(t, s) {
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const row = (y / 16) | 0, off = (row & 1) ? 16 : 0;
+    const lx = (x + off) % 32, ly = y % 16;
+    const bx = ((x + off) / 32) | 0;
+    let v = 104 + (fbm(x, y, 0.070, s) * 40) | 0;
+    v += (ihash(bx, row, s + 3) - 0.5) * 34;
+    if (lx < 2 || ly < 2) v -= 44;
+    t[y * TEX + x] = C(v + 16, v - 4, v - 22);
+  }
+}
+/* --- 3 苔藓石墙 --- */
+function genMoss(t, s) {
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const n = fbm(x, y, 0.055, s);
+    let v = 86 + (n * 48) | 0;
+    if ((x % 32) < 2 || (y % 32) < 2) v -= 32;
+    const m = fbm(x * 0.75 + 40, y * 0.75, 0.060, s + 11);
+    if (m > 0.55) {
+      const k = Math.min(1, (m - 0.55) * 3.2);
+      t[y * TEX + x] = C(v * (1 - k) + 44 * k, v * (1 - k) + 104 * k, v * (1 - k) + 52 * k);
+    } else {
+      t[y * TEX + x] = C(v + 2, v + 2, v - 8);
+    }
+  }
+}
+/* --- 4 木门 --- */
+function genDoor(t, s) {
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const plank = (x / 22) | 0;
+    const seam = (x % 22) < 2;
+    let v = 74 + (fbm(x * 0.4, y * 3.2, 0.35, s + plank) * 46) | 0;
+    if (seam) v -= 40;
+    // 铁箍
+    if (y > 24 && y < 40 || y > 88 && y < 104) v = 46 + (ihash(x, y, s) * 22) | 0;
+    // 铆钉
+    const dx = x - 34, dy = (y > 24 && y < 40) ? y - 32 : y - 96;
+    if ((x - 34) * (x - 34) + dy * dy < 22) v += 40;
+    if ((x - 94) * (x - 94) + dy * dy < 22) v += 40;
+    t[y * TEX + x] = C(v + 32, v - 6, v - 34);
+  }
+}
+/* --- 5 玄武岩（柱状节理 + 岩浆裂缝） --- */
+function genBasalt(t, s) {
+  const mod = (a, m) => ((a % m) + m) % m;
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const n = fbm(x, y, 0.060, s);
+    let v = ((44 + n * 46) | 0);
+
+    /* 两组斜向节理，边缘用噪声扰动，得到宽窄一致、走向明确的裂缝 */
+    const wob = (vnoise(x * 0.040, y * 0.040, s + 3) - 0.5) * 28;
+    const j1 = Math.abs(mod(x + y * 0.45 + wob, 44) - 22);
+    const j2 = Math.abs(mod(x * 0.8 - y + wob * 0.7, 71) - 35);
+    const seam = Math.min(j1, j2);
+
+    if (seam < 1.7) {
+      const k = 1 - seam / 1.7;                 /* 裂缝芯：炽热岩浆 */
+      t[y * TEX + x] = C(148 + 107 * k, 58 + 82 * k, 16 + 18 * k);
+      continue;
+    }
+    if (seam < 4.0) {
+      const k = 1 - (seam - 1.7) / 2.3;         /* 外圈余温 */
+      v += 24 * k;
+    }
+    if (ihash(x, y, s + 9) > 0.99) v += 14;
+    t[y * TEX + x] = C(v + 6, v - 4, v - 10);
+  }
+}
+/* --- 6 冰晶 --- */
+function genIce(t, s) {
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const n = fbm(x, y, 0.055, s);
+    const cell = Math.floor(x / 32) * 13 + Math.floor(y / 32) * 7;
+    let v = 108 + (n * 66) | 0;
+    v += (ihash(Math.floor(x / 32), Math.floor(y / 32), s + 21) - 0.5) * 40;
+    let r = v * 0.55, g = v * 0.80 + 30, b = v * 0.99 + 52;
+    const c = fbm(x * 1.1 - 5, y * 1.1 + 9, 0.070, s + 55);
+    const d = Math.abs(c - 0.5);
+    if (d < 0.020) {
+      const k = 1 - d / 0.020;
+      r += 110 * k; g += 100 * k; b += 80 * k;
+    }
+    if (((x + y * 2) % 64) < 2) { r += 24; g += 28; b += 32; }
+    if ((x % 32) < 1 || (y % 32) < 1) { r -= 32; g -= 38; b -= 40; }
+    t[y * TEX + x] = C(r, g, b);
+  }
+}
+/* --- 7 虚空石 --- */
+function genVoid(t, s) {
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const n = fbm(x, y, 0.050, s);
+    let v = 34 + (n * 38) | 0;
+    const fog = fbm(x * 0.6, y * 0.6, 0.030, s + 31);
+    let r = v + 16 * fog, g = v - 4, b = v + 26 * fog + 18;
+    if (ihash(x, y, s + 77) > 0.988) { r += 90; g += 86; b += 100; }  // 星点
+    if ((x % 32) < 1 || (y % 32) < 1) { r -= 10; g -= 12; b -= 10; }
+    t[y * TEX + x] = C(r, g, b);
+  }
+}
+/* --- 8 寒铁门 --- */
+function genIronDoor(t, s) {
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    let v = 78 + (fbm(x * 0.5, y * 4.0, 0.30, s) * 30) | 0;
+    if (Math.abs(x - 63) < 3 || Math.abs(x - 64) < 2) v -= 34;   // 中缝
+    if ((y > 28 && y < 38) || (y > 90 && y < 100)) v += 16;      // 加强筋
+    if (x % 40 < 2) v -= 8;
+    // 铆钉四角
+    for (const rx of [26, 102]) for (const ry of [28, 94]) {
+      const d2 = (x - rx) * (x - rx) + (y - ry) * (y - ry);
+      if (d2 < 20) v += 46; else if (d2 < 34) v -= 14;
+    }
+    t[y * TEX + x] = C(v + 6, v + 14, v + 26);
+  }
+}
+
+/* --- 地板 / 天花板：style 0 石砖 1 熔岩 2 冰 --- */
+function genFloor(t, s, style) {
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const n = fbm(x, y, 0.055, s);
+    const tx = (x / 32) | 0, ty = (y / 32) | 0;
+    let v = ((88 + n * 44) | 0) + (tx ^ ty) * 5;
+    if ((x % 32) < 2 || (y % 32) < 2) v -= 38;
+    let col;
+    if (style === 0) col = C(v + 6, v, v - 10);
+    else if (style === 1) {
+      /* 黑岩地面 + 稀疏的岩浆缝（走向明确，不要碎点） */
+      const md = (a, m) => ((a % m) + m) % m;
+      const wob = (vnoise(x * 0.04, y * 0.04, s + 7) - 0.5) * 30;
+      const j = Math.abs(md(x + y * 0.55 + wob, 54) - 27);
+      if (j < 1.6) { const k = 1 - j / 1.6; col = C(136 + 114 * k, 48 + 62 * k, 15 + 15 * k); }
+      else if (j < 3.4) { const k = 1 - (j - 1.6) / 1.8; col = C(v * 0.62 + 26 * k, v * 0.58 + 4 * k, v * 0.55); }
+      else col = C(v * 0.60, v * 0.55, v * 0.53);
+    } else {
+      col = C(v * 0.62 + 10, v * 0.80 + 26, v * 0.96 + 44);
+    }
+    t[y * TEX + x] = col;
+  }
+}
+function genCeil(t, s, style) {
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const n = fbm(x, y, 0.040, s);
+    let v = 34 + (n * 28) | 0;
+    if ((x % 32) < 1 || (y % 32) < 1) v -= 10;
+    let col;
+    if (style === 0) col = C(v + 4, v + 2, v);
+    else if (style === 1) col = C(v + 10, v - 6, v - 10);
+    else col = C(v * 0.8, v * 1.05, v * 1.3 + 12);
+    t[y * TEX + x] = col;
+  }
+}
+
+/* --- 精灵：透明像素用 alpha=0 表示 --- */
+function newSpr() { return new Uint32Array(TEX * TEX); }
+
+function genSlime(purple) {
+  const t = newSpr();
+  const cx = 64, cy = 68, rx = 42, ry = 40;
+  const base = purple ? [126, 62, 168] : [58, 168, 96];
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const dx = (x - cx) / rx;
+    let dy = (y - cy) / ry;
+    if (y > cy) dy = (y - cy) / (ry * 0.92);
+    const d2 = dx * dx + dy * dy;
+    if (d2 > 1) { t[y * TEX + x] = 0; continue; }
+    // 竖向渐变 + 左上高光
+    const g = 1 - dy * 0.55 - Math.abs(dx) * 0.18;
+    const hi = Math.max(0, 1 - Math.hypot((x - 46) / 30, (y - 46) / 26));
+    const k = Math.max(0.32, Math.min(1.35, g + hi * 0.55));
+    t[y * TEX + x] = C(base[0] * k + hi * 90, base[1] * k + hi * 90, base[2] * k + hi * 90);
+  }
+  // 眼睛
+  for (const ex of [50, 78]) {
+    for (let y = 52; y < 66; y++) for (let x = ex - 6; x < ex + 6; x++) {
+      const dx = (x - ex) / 6, dy = (y - 59) / 7;
+      if (dx * dx + dy * dy <= 1) t[y * TEX + x] = C(16, 20, 18);
+    }
+    for (let y = 54; y < 60; y++) for (let x = ex - 4; x < ex - 1; x++) {
+      t[y * TEX + x] = C(226, 236, 232);
+    }
+  }
+  // 嘴
+  for (let x = 54; x < 74; x++) {
+    const yy = 78 + Math.round(Math.sin((x - 54) / 20 * Math.PI) * 4);
+    for (let k = 0; k < 3; k++) t[(yy + k) * TEX + x] = C(18, 22, 20);
+  }
+  return t;
+}
+
+function genCoin() {
+  const t = newSpr();
+  const cx = 64, cy = 64, r = 30;
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const d = Math.hypot(x - cx, y - cy) / r;
+    if (d > 1) { t[y * TEX + x] = 0; continue; }
+    const k = 1.05 - d * 0.5 + Math.max(0, 1 - Math.hypot((x - 54) / 16, (y - 52) / 14)) * 0.4;
+    let col = C(238 * k, 190 * k, 54 * k);
+    if (d > 0.74 && d < 0.88) col = C(180 * k, 132 * k, 30 * k);
+    t[y * TEX + x] = col;
+  }
+  return t;
+}
+
+function genPotion() {
+  const t = newSpr();
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    let hit = false, col = 0;
+    // 瓶颈
+    if (x >= 56 && x < 72 && y >= 24 && y < 44) { hit = true; col = C(120, 210, 190); }
+    // 瓶身
+    const dx = (x - 64) / 26, dy = (y - 78) / 30;
+    if (dx * dx + dy * dy <= 1) {
+      hit = true;
+      const k = 0.75 + Math.max(0, 1 - Math.hypot((x - 54) / 14, (y - 66) / 14)) * 0.7;
+      col = C(198 * k, 46 * k, 56 * k);
+    }
+    // 瓶塞
+    if (x >= 55 && x < 73 && y >= 16 && y < 26) { hit = true; col = C(150, 116, 70); }
+    t[y * TEX + x] = hit ? col : 0;
+  }
+  return t;
+}
+
+function genAmmo() {
+  const t = newSpr();
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    let hit = false, col = 0;
+    if (x >= 30 && x < 98 && y >= 52 && y < 104) {
+      hit = true;
+      const k = 0.85 + fbm(x * 0.7, y * 0.7, 8, 91) * 0.4;
+      col = C(122 * k, 96 * k, 58 * k);
+      if (x < 34 || x > 93 || y < 56 || y > 99) col = C(78, 60, 36);
+      if (Math.abs(y - 78) < 2) col = C(58, 44, 26);
+    }
+    // 两发子弹
+    for (const bx of [50, 74]) {
+      if (x >= bx && x < bx + 8 && y >= 34 && y < 54) { hit = true; col = C(198, 162, 66); }
+      if (x >= bx && x < bx + 8 && y >= 26 && y < 36) { hit = true; col = C(214, 178, 92); }
+    }
+    t[y * TEX + x] = hit ? col : 0;
+  }
+  return t;
+}
+
+function genPortal() {
+  const t = newSpr();
+  const cx = 64, cy = 76, rx = 44, ry = 54;
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const dx = (x - cx) / rx, dy = (y - cy) / ry;
+    const d = Math.sqrt(dx * dx + dy * dy);
+    if (d > 1) { t[y * TEX + x] = 0; continue; }
+    const ring = Math.abs(d - 0.86);
+    let col;
+    if (ring < 0.09) {
+      const k = 1 - ring / 0.09;
+      col = C(120 + 130 * k, 235 * k + 20, 150 + 90 * k);
+    } else {
+      const k = (1 - d) * 0.9;
+      col = C(18 + 60 * k, 90 + 150 * k, 60 + 110 * k);
+    }
+    t[y * TEX + x] = col;
+  }
+  return t;
+}
+
+function buildTextures(chapter) {
+  if (texFloor[chapter]) return;   // 已生成
+  const base = chapter * 3000;
+  if (chapter === 0) {
+    if (!texWall[1]) { genStone(texWall[1] = newTex(), 1001); }
+    if (!texWall[2]) { genBrick(texWall[2] = newTex(), 2002); }
+    if (!texWall[3]) { genMoss(texWall[3] = newTex(), 3003); }
+    if (!texWall[4]) { genDoor(texWall[4] = newTex(), 4004); }
+  } else if (chapter === 1) {
+    if (!texWall[5]) { genBasalt(texWall[5] = newTex(), 5005); }
+    if (!texWall[2]) { genBrick(texWall[2] = newTex(), 2002); }
+    if (!texWall[1]) { genStone(texWall[1] = newTex(), 1001); }
+    if (!texWall[8]) { genIronDoor(texWall[8] = newTex(), 8008); }
+  } else {
+    if (!texWall[6]) { genIce(texWall[6] = newTex(), 6006); }
+    if (!texWall[7]) { genVoid(texWall[7] = newTex(), 7007); }
+    if (!texWall[1]) { genStone(texWall[1] = newTex(), 1001); }
+    if (!texWall[8]) { genIronDoor(texWall[8] = newTex(), 8008); }
+  }
+  texFloor[chapter] = newTex(); genFloor(texFloor[chapter], base + 111, chapter);
+  texCeil[chapter]  = newTex(); genCeil (texCeil[chapter],  base + 222, chapter);
+
+  if (!sprSlime)  sprSlime  = genSlime(false);
+  if (!sprBoss)   sprBoss   = genSlime(true);
+  if (!sprCoin)   sprCoin   = genCoin();
+  if (!sprPotion) sprPotion = genPotion();
+  if (!sprAmmo)   sprAmmo   = genAmmo();
+  if (!sprPortal) sprPortal = genPortal();
+}
+
+/* =====================================================================
+   关卡数据
+   ===================================================================== */
+const LEVELS = [
+  { name: '灰石地牢', hint: '清光敌人，走进绿色传送门', ch: 0, en: 4,  hp: 100, spd: 1.55, dmg: 12, boss: 0 },
+  { name: '苔藓洞窟', hint: '洞里的东西比上面更耐打',   ch: 0, en: 5,  hp: 130, spd: 1.70, dmg: 14, boss: 0 },
+  { name: '赤砖墓道', hint: '砖墙背后藏着更多东西',     ch: 0, en: 6,  hp: 160, spd: 1.85, dmg: 16, boss: 0 },
+  { name: '铁门回廊', hint: '注意拐角，它们会绕后',     ch: 0, en: 7,  hp: 200, spd: 2.00, dmg: 18, boss: 0 },
+  { name: '深渊王座', hint: '击败守门的深渊之主',       ch: 0, en: 5,  hp: 230, spd: 2.05, dmg: 20, boss: 1, bossName: '深渊之主', bossHp: 520 },
+  { name: '熔岩裂口', hint: '岩壁上透出橙红的裂缝',     ch: 1, en: 8,  hp: 230, spd: 2.10, dmg: 21, boss: 0 },
+  { name: '灰烬矿道', hint: '这里连空气都是烫的',       ch: 1, en: 9,  hp: 260, spd: 2.15, dmg: 22, boss: 0 },
+  { name: '熔炉大厅', hint: '别在开阔地停留',           ch: 1, en: 9,  hp: 290, spd: 2.20, dmg: 23, boss: 0 },
+  { name: '岩浆回廊', hint: '走廊尽头通常有东西等着',   ch: 1, en: 10, hp: 320, spd: 2.25, dmg: 24, boss: 0 },
+  { name: '熔核祭坛', hint: '熔核巨像守着出口',         ch: 1, en: 6,  hp: 340, spd: 2.30, dmg: 26, boss: 1, bossName: '熔核巨像', bossHp: 720 },
+  { name: '霜蚀岩窟', hint: '冰层下面的石头在动',       ch: 2, en: 10, hp: 350, spd: 2.30, dmg: 25, boss: 0 },
+  { name: '寒晶长廊', hint: '晶体墙会反光，别被骗了',   ch: 2, en: 11, hp: 380, spd: 2.35, dmg: 26, boss: 0 },
+  { name: '虚空回廊', hint: '这里的黑不是没有光',       ch: 2, en: 11, hp: 410, spd: 2.40, dmg: 27, boss: 0 },
+  { name: '星陨前庭', hint: '最后的走廊，别浪费子弹',   ch: 2, en: 12, hp: 440, spd: 2.45, dmg: 28, boss: 0 },
+  { name: '终焉深渊', hint: '击败深渊主宰，才能出去',   ch: 2, en: 7,  hp: 470, spd: 2.50, dmg: 30, boss: 1, bossName: '深渊主宰', bossHp: 980 }
+];
+const CHAPTER_NAME = ['第一章 · 灰石地牢', '第二章 · 熔火矿脉', '第三章 · 霜寂深渊'];
+const LEVEL_MAX = LEVELS.length;
+
+/* 墙体材质按章节主题分配 */
+function wallKindFor(ch, h) {
+  if (ch === 0) return h < 68 ? 1 : h < 90 ? 2 : 3;
+  if (ch === 1) return h < 74 ? 5 : h < 92 ? 2 : 1;
+  return h < 74 ? 6 : h < 93 ? 7 : 1;
+}
+
+/* =====================================================================
+   世界状态
+   ===================================================================== */
+const map = new Uint8Array(MAPW * MAPH);
+
+const g = {
+  state: 0,          // 0 标题 1 游戏 2 暂停 3 死亡 4 通关
+  level: 1, chapter: 0,
+  px: 2.5, py: 2.5, pa: 0,
+  hp: 100, maxhp: 100, ammo: 30, score: 0,
+  levelTime: 0,
+  ents: [],
+  exitX: 0, exitY: 0, exitOn: 0,
+  bossHp: 0, bossMax: 0, bossName: '',
+  msg: '', msgT: 0,
+  muzzle: 0, recoil: 0, hurt: 0, flashRed: 0, flashGreen: 0,
+  fireCd: 0, bob: 0, killed: 0,
+  deadT: 0, winT: 0,
+  frames: 0
+};
+
+const M = (x, y) => (x < 0 || y < 0 || x >= MAPW || y >= MAPH) ? 1 : map[y * MAPW + x];
+
+/* ---------------- 关卡生成 ---------------- */
+function buildLevel(lv) {
+  const def = LEVELS[lv - 1];
+  if (g.chapter !== def.ch) { g.chapter = def.ch; buildTextures(def.ch); }
+  buildTextures(def.ch);
+
+  srand(0x9E3779B9 ^ Math.imul(lv, 2654435761));
+
+  map.fill(1);                                     // 全部先填成墙
+
+  const rooms = [];
+  for (let gy = 0; gy < 3; gy++) for (let gx = 0; gx < 3; gx++) {
+    const rw = ri(4, 6), rh = ri(4, 6);
+    const xs = gx * 7 + 1, ys = gy * 7 + 1;
+    const x0 = xs + ri(0, 7 - rw);
+    const y0 = ys + ri(0, 7 - rh);
+    rooms.push({ gx, gy, x0, y0, x1: x0 + rw - 1, y1: y0 + rh - 1,
+                 cx: (x0 + x0 + rw - 1) >> 1, cy: (y0 + y0 + rh - 1) >> 1 });
+    for (let y = y0; y <= y0 + rh - 1; y++)
+      for (let x = x0; x <= x0 + rw - 1; x++) map[y * MAPW + x] = 0;
+  }
+  const at = (gx, gy) => rooms[gy * 3 + gx];
+
+  /* L 形走廊：相邻房间中心互连（网格生成树，天然连通） */
+  function carve(x0, y0, x1, y1) {
+    let x = x0, y = y0;
+    while (x !== x1) { map[y * MAPW + x] = 0; x += x1 > x ? 1 : -1; }
+    while (y !== y1) { map[y * MAPW + x] = 0; y += y1 > y ? 1 : -1; }
+    map[y * MAPW + x] = 0;
+  }
+  function link(a, b) {
+    if (rnd() & 1) { carve(a.cx, a.cy, b.cx, b.cy); }
+    else           { carve(a.cx, a.cy, a.cx, b.cy); carve(a.cx, b.cy, b.cx, b.cy); }
+  }
+  for (let gy = 0; gy < 3; gy++) for (let gx = 0; gx < 3; gx++) {
+    if (gx < 2) link(at(gx, gy), at(gx + 1, gy));
+    if (gy < 2) link(at(gx, gy), at(gx, gy + 1));
+  }
+  /* 随机环路：避免整张图只有一条主干道。
+     注意 gy 只能取 0..1 —— 取到 2 时 at(gx, gy+1) 会是第 10 个房间（不存在） */
+  for (let k = 0; k < 2; k++) {
+    const gx = ri(0, 1), gy = ri(0, 1);
+    if (rnd() & 1) link(at(gx, gy), at(gx + 1, gy));
+    else link(at(gx, gy), at(gx, gy + 1));
+  }
+
+  /* 出生点与传送门：出生在 0 号房间，出口放最远房间 */
+  const start = at(0, 0);
+  let far = rooms[0], bestD = -1;
+  for (const r of rooms) {
+    const d = (r.cx - start.cx) ** 2 + (r.cy - start.cy) ** 2;
+    if (d > bestD) { bestD = d; far = r; }
+  }
+  g.px = start.cx + 0.5; g.py = start.cy + 0.5;
+  g.pa = Math.atan2(far.cy - start.cy, far.cx - start.cx);
+  g.exitX = far.cx + 0.5; g.exitY = far.cy + 0.5;
+
+  /* 按主题刷墙材质 */
+  for (let y = 1; y < MAPH - 1; y++) for (let x = 1; x < MAPW - 1; x++) {
+    if (!map[y * MAPW + x]) continue;
+    const h = ri(0, 99);
+    map[y * MAPW + x] = wallKindFor(def.ch, h);
+  }
+  /* 一格厚、两侧可走的墙上贴几扇装饰门 */
+  const doorKind = def.ch === 2 ? 8 : 4;
+  let doors = 0;
+  for (let y = 1; y < MAPH - 1 && doors < 8; y++) {
+    for (let x = 1; x < MAPW - 1 && doors < 8; x++) {
+      if (!map[y * MAPW + x]) continue;
+      const up = !M(x, y - 1), dn = !M(x, y + 1), lf = !M(x - 1, y), rt = !M(x + 1, y);
+      const vert = up && dn && !lf && !rt, horz = lf && rt && !up && !dn;
+      if ((vert || horz) && ri(0, 99) < 40) { map[y * MAPW + x] = doorKind; doors++; }
+    }
+  }
+
+  /* 实体 */
+  g.ents = [];
+  const used = new Set();
+  const key = (x, y) => x + ',' + y;
+  function freeSpot(minDist) {
+    for (let tries = 0; tries < 260; tries++) {
+      const r = rooms[ri(0, rooms.length - 1)];
+      const x = r.x0 + ri(0, r.x1 - r.x0);
+      const y = r.y0 + ri(0, r.y1 - r.y0);
+      if (M(x, y)) continue;
+      if (key(x, y) === key(g.px | 0, g.py | 0)) continue;
+      const d = Math.hypot(x + 0.5 - g.px, y + 0.5 - g.py);
+      if (d < minDist) continue;
+      if (used.has(key(x, y))) continue;
+      used.add(key(x, y));
+      return { x: x + 0.5, y: y + 0.5 };
+    }
+    return null;
+  }
+
+  for (let i = 0; i < def.en; i++) {
+    const s = freeSpot(3.4);
+    if (!s) break;
+    g.ents.push({ type: 'enemy', x: s.x, y: s.y, hp: def.hp, maxhp: def.hp,
+                  spd: def.spd, dmg: def.dmg, scale: 1, big: 0, hitT: 0, atkCd: 0, wander: 0, wa: rf() * 6.28 });
+  }
+  if (def.boss) {
+    const s = freeSpot(4.0);
+    if (s) {
+      g.ents.push({ type: 'enemy', x: s.x, y: s.y, hp: def.bossHp, maxhp: def.bossHp,
+                    spd: 1.62, dmg: def.dmg + 6, scale: 1.8, big: 1, hitT: 0, atkCd: 0, wander: 0, wa: 0 });
+      g.bossMax = def.bossHp; g.bossHp = def.bossHp; g.bossName = def.bossName;
+    }
+  } else { g.bossMax = 0; g.bossHp = 0; }
+
+  for (let i = 0; i < 7; i++) { const s = freeSpot(1.5); if (s) g.ents.push({ type: 'coin', x: s.x, y: s.y }); }
+  for (let i = 0; i < 2; i++) { const s = freeSpot(1.5); if (s) g.ents.push({ type: 'potion', x: s.x, y: s.y }); }
+  for (let i = 0; i < 2; i++) { const s = freeSpot(1.5); if (s) g.ents.push({ type: 'ammo', x: s.x, y: s.y }); }
+
+  g.exitOn = 0;
+  g.levelTime = 0;
+  g.msg = def.hint; g.msgT = 3.2;
+}
+
+/* ---------------- 碰撞 ---------------- */
+function canStand(x, y) {
+  const r = 0.26;
+  for (const [ox, oy] of [[-r, -r], [r, -r], [-r, r], [r, r]]) {
+    if (M(Math.floor(x + ox), Math.floor(y + oy))) return false;
+  }
+  return true;
+}
+function move(dx, dy) {
+  if (canStand(g.px + dx, g.py)) g.px += dx;
+  if (canStand(g.px, g.py + dy)) g.py += dy;
+}
+/* 两点之间是否无遮挡 */
+function los(x0, y0, x1, y1) {
+  const dx = x1 - x0, dy = y1 - y0;
+  const d = Math.hypot(dx, dy);
+  if (d < 1e-6) return true;
+  const n = Math.ceil(d / 0.08);
+  for (let i = 1; i < n; i++) {
+    const t = i / n;
+    if (M(Math.floor(x0 + dx * t), Math.floor(y0 + dy * t))) return false;
+  }
+  return true;
+}
+
+/* ---------------- 输入 ---------------- */
+const keys = Object.create(null);
+let mouseDown = false, paused = false;
+
+/* 指针锁定：新版浏览器返回 Promise，headless / 不支持时要安静地失败 */
+let lockEver = false;
+function lockPointer() {
+  try {
+    const p = cv.requestPointerLock && cv.requestPointerLock();
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch (e) { /* 忽略：不影响键盘操作 */ }
+}
+function unlockPointer() {
+  try { if (document.exitPointerLock) document.exitPointerLock(); } catch (e) {}
+}
+/* Esc 退出锁定是浏览器行为，keydown 未必能收到，所以用这条事件补上暂停 */
+document.addEventListener('pointerlockchange', () => {
+  if (document.pointerLockElement === cv) lockEver = true;
+  else if (lockEver && g.state === 1) { g.state = 2; mouseDown = false; }
+});
+
+addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+  if (['w', 'a', 's', 'd', ' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) e.preventDefault();
+  if (k === 'escape') togglePause();
+  if (k === 'enter') {
+    if (g.state === 0) startGame(1);
+    else if (g.state === 3) { restartLevel(); }
+    else if (g.state === 4) { startGame(1); }
+    else if (g.state === 2) togglePause();
+  }
+  if (g.state === 0 && (k === '1' || k === '2' || k === '3')) {
+    startGame((+k - 1) * 5 + 1);
+  }
+  if (k === 'r') {
+    if (g.state === 1) startGame(1);
+    else if (g.state === 3) restartLevel();
+    else if (g.state === 4) startGame(1);
+  }
+}, { passive: false });
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+addEventListener('blur', () => { for (const k in keys) keys[k] = false; mouseDown = false; });
+
+const cv = document.getElementById('cv');
+cv.addEventListener('mousedown', e => {
+  if (e.button !== 0) return;
+  if (g.state === 0) { startGame(1); return; }
+  if (g.state === 2) { togglePause(); return; }
+  if (g.state === 3) { restartLevel(); return; }
+  if (g.state === 4) { startGame(1); return; }
+  mouseDown = true;
+  if (document.pointerLockElement !== cv) lockPointer();
+  e.preventDefault();
+});
+addEventListener('mouseup', () => { mouseDown = false; });
+addEventListener('mousemove', e => {
+  if (document.pointerLockElement === cv && g.state === 1) {
+    g.pa += e.movementX * 0.0022;
+  }
+});
+cv.addEventListener('contextmenu', e => e.preventDefault());
+
+function togglePause() {
+  if (g.state === 1) { g.state = 2; paused = true; unlockPointer(); }
+  else if (g.state === 2) { g.state = 1; paused = false; lockPointer(); }
+}
+
+function startGame(lv) {
+  g.level = lv; g.score = 0; g.maxhp = 100; g.hp = 100; g.ammo = 30;
+  g.state = 1; paused = false;
+  buildLevel(lv);
+  if (document.pointerLockElement !== cv) lockPointer();
+}
+function restartLevel() {
+  g.hp = g.maxhp; g.ammo = Math.max(g.ammo, 20); g.state = 1;
+  buildLevel(g.level);
+}
+function nextLevel() {
+  g.hp = Math.min(g.maxhp, g.hp + 30);
+  g.ammo += 18;
+  g.maxhp += 10;
+  if (g.level >= LEVEL_MAX) { g.state = 4; g.winT = 0; return; }
+  g.level++;
+  buildLevel(g.level);
+  g.state = 1;
+}
+
+/* ---------------- 更新 ---------------- */
+function update(dt) {
+  if (g.state !== 1) {
+    if (g.state === 3) g.deadT += dt;
+    if (g.state === 4) g.winT += dt;
+    return;
+  }
+  g.levelTime += dt;
+  if (g.muzzle > 0) g.muzzle -= dt;
+  if (g.recoil > 0) g.recoil -= dt * 4;
+  if (g.hurt > 0) g.hurt -= dt * 2.5;
+  if (g.flashRed > 0) g.flashRed -= dt * 2.2;
+  if (g.flashGreen > 0) g.flashGreen -= dt * 2.2;
+  if (g.msgT > 0) g.msgT -= dt;
+  if (g.fireCd > 0) g.fireCd -= dt;
+
+  /* 移动 */
+  const run = keys['shift'];
+  const spd = (run ? 4.05 : 2.55) * dt;
+  const dirX = Math.cos(g.pa), dirY = Math.sin(g.pa);
+  let fx = 0, fy = 0;
+  if (keys['w']) { fx += dirX; fy += dirY; }
+  if (keys['s']) { fx -= dirX; fy -= dirY; }
+  if (keys['a']) { fx += dirY; fy -= dirX; }
+  if (keys['d']) { fx -= dirY; fy += dirX; }
+  const fl = Math.hypot(fx, fy);
+  if (fl > 0) {
+    move(fx / fl * spd, fy / fl * spd);
+    g.bob += dt * (run ? 13 : 8.5);
+  } else {
+    g.bob += dt * 2.0;
+  }
+  if (keys['arrowleft']) g.pa -= dt * 2.4;
+  if (keys['arrowright']) g.pa += dt * 2.4;
+
+  /* 开火 */
+  if ((mouseDown || keys[' ']) && g.fireCd <= 0 && g.ammo > 0) {
+    shoot();
+    g.fireCd = 0.16;
+  }
+
+  /* 敌人 */
+  let alive = 0;
+  for (const e of g.ents) {
+    if (e.type !== 'enemy') continue;
+    if (e.hp <= 0) continue;
+    alive++;
+    if (e.hitT > 0) e.hitT -= dt * 5;      // 受击闪白（只影响视觉）
+    if (e.atkCd > 0) e.atkCd -= dt;        // 攻击冷却（独立于闪白，避免被连射时免疫伤害）
+
+    const dx = g.px - e.x, dy = g.py - e.y;
+    const dist = Math.hypot(dx, dy);
+    let tx = 0, ty = 0;
+    if (dist < 8.5 && los(e.x, e.y, g.px, g.py)) {
+      tx = dx / (dist || 1); ty = dy / (dist || 1);
+    } else {
+      e.wander -= dt;
+      if (e.wander <= 0) { e.wa = rf() * 6.283; e.wander = 0.9 + rf() * 1.4; }
+      tx = Math.cos(e.wa) * 0.55; ty = Math.sin(e.wa) * 0.55;
+    }
+    const step = e.spd * dt;
+    const nx = e.x + tx * step, ny = e.y + ty * step;
+    if (canStand(nx, e.y)) e.x = nx;
+    if (canStand(e.x, ny)) e.y = ny;
+
+    /* 接触伤害 */
+    if (dist < 0.72 && e.atkCd <= 0) {
+      g.hp -= e.dmg;
+      g.flashRed = 1;
+      g.hurt = 1;
+      e.atkCd = 0.85;
+      if (g.hp <= 0) { g.hp = 0; g.state = 3; g.deadT = 0; unlockPointer(); }
+    }
+    g.hp = Math.min(g.hp, g.maxhp);
+  }
+
+  /* 传送门：本关清空后开启 */
+  if (alive === 0) {
+    if (!g.exitOn) { g.exitOn = 1; g.msg = '敌人已清空 · 走进传送门进入下一关'; g.msgT = 3.5; }
+    if (Math.hypot(g.px - g.exitX, g.py - g.exitY) < 0.85) { nextLevel(); return; }
+  }
+
+  /* 拾取 */
+  for (const e of g.ents) {
+    if (e.type === 'enemy' || e.taken) continue;
+    if (Math.hypot(g.px - e.x, g.py - e.y) > 0.78) continue;
+    if (e.type === 'coin') { g.score += 50; g.msg = '+50'; g.msgT = 0.9; }
+    else if (e.type === 'potion') { g.hp = Math.min(g.maxhp, g.hp + 28); g.msg = '生命 +28'; g.msgT = 1.2; g.flashGreen = 1; }
+    else if (e.type === 'ammo') { g.ammo += 12; g.msg = '子弹 +12'; g.msgT = 1.2; }
+    e.taken = true;
+  }
+}
+
+function shoot() {
+  g.ammo--;
+  g.muzzle = 0.075;
+  g.recoil = 1;
+  let best = null, bestD = 1e9;
+  for (const e of g.ents) {
+    if (e.type !== 'enemy' || e.hp <= 0) continue;
+    const dx = e.x - g.px, dy = e.y - g.py;
+    const d = Math.hypot(dx, dy);
+    if (d > 18) continue;
+    let ang = Math.atan2(dy, dx) - g.pa;
+    while (ang > Math.PI) ang -= Math.PI * 2;
+    while (ang < -Math.PI) ang += Math.PI * 2;
+    const halfW = Math.atan(0.16 / Math.max(0.5, d)) + 0.035;
+    if (Math.abs(ang) > halfW) continue;
+    if (!los(g.px, g.py, e.x, e.y)) continue;
+    if (d < bestD) { bestD = d; best = e; }
+  }
+  if (!best) return;
+  best.hp -= 58;
+  best.hitT = 0.28;
+  if (best.hp <= 0) {
+    g.score += best.big ? 1500 : 120;
+    if (best.big) { g.bossHp = 0; g.msg = best.big && g.level === 15 ? '深渊主宰倒下了 · +1500' : 'Boss 倒下了 · +1500'; g.msgT = 3; }
+    else { g.msg = '+120'; g.msgT = 0.8; }
+  } else if (best.big) {
+    g.bossHp = best.hp;
+  }
+}
+
+/* =====================================================================
+   渲染
+   ===================================================================== */
+const off = document.createElement('canvas');
+off.width = RW; off.height = RH;
+const offCtx = off.getContext('2d');
+const imgData = offCtx.createImageData(RW, RH);
+const buf = new Uint32Array(imgData.data.buffer);
+const zbuf = new Float32Array(RW);
+const ctx = cv.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+function shade(c, f) {
+  if (f >= 0.999) return c;
+  const r = (c & 255) * f;
+  const g2 = ((c >> 8) & 255) * f;
+  const b = ((c >> 16) & 255) * f;
+  return ((0xff000000 | (cl(b) << 16) | (cl(g2) << 8) | cl(r)) >>> 0);
+}
+
+function render() {
+  const dirX = Math.cos(g.pa), dirY = Math.sin(g.pa);
+  const planeX = -dirY * FOV, planeY = dirX * FOV;
+  const fl = texFloor[g.chapter], ce = texCeil[g.chapter];
+  const px = g.px, py = g.py;
+
+  /* ---------- 1. 地面与天花板：逐行投射 ---------- */
+  const halfH = RH / 2;
+  const rdx0 = dirX - planeX, rdy0 = dirY - planeY;
+  const rdx1 = dirX + planeX, rdy1 = dirY + planeY;
+
+  for (let y = 0; y < RH; y++) {
+    const isFloor = y >= halfH;
+    const p = isFloor ? (y + 0.5 - halfH) : (halfH - y - 0.5);
+    if (p < 0.5) {                       // 地平线附近，画成远处黑
+      const rowStart = y * RW;
+      for (let x = 0; x < RW; x++) buf[rowStart + x] = 0xff05070a;
+      continue;
+    }
+    const rowDist = (0.5 * RH) / p;
+    const stepX = rowDist * (rdx1 - rdx0) / RW;
+    const stepY = rowDist * (rdy1 - rdy0) / RW;
+    let fx = px + rowDist * rdx0;
+    let fy = py + rowDist * rdy0;
+
+    let light = 1.02 - rowDist * 0.055;
+    if (light < 0.20) light = 0.20;
+    if (!isFloor) light *= 0.62;
+
+    const tex = isFloor ? fl : ce;
+    const rowStart = y * RW;
+
+    for (let x = 0; x < RW; x++) {
+      const tx = ((fx * TEX) | 0) & (TEX - 1);
+      const ty = ((fy * TEX) | 0) & (TEX - 1);
+      buf[rowStart + x] = shade(tex[(ty << TSH) + tx], light);
+      fx += stepX; fy += stepY;
+    }
+  }
+
+  /* ---------- 2. 墙体：逐列 DDA ---------- */
+  const bob = Math.sin(g.bob) * 2.2;          // 走路时的上下晃动，提到循环外只算一次
+  for (let x = 0; x < RW; x++) {
+    const camX = 2 * x / RW - 1;
+    const rdX = dirX + planeX * camX;
+    const rdY = dirY + planeY * camX;
+
+    let mapX = Math.floor(px), mapY = Math.floor(py);
+    const ddx = rdX === 0 ? 1e30 : Math.abs(1 / rdX);
+    const ddy = rdY === 0 ? 1e30 : Math.abs(1 / rdY);
+
+    let stepX, stepY, sideX, sideY;
+    if (rdX < 0) { stepX = -1; sideX = (px - mapX) * ddx; }
+    else         { stepX = 1;  sideX = (mapX + 1 - px) * ddx; }
+    if (rdY < 0) { stepY = -1; sideY = (py - mapY) * ddy; }
+    else         { stepY = 1;  sideY = (mapY + 1 - py) * ddy; }
+
+    let side = 0, hit = 0, guard = 0;
+    while (!hit && guard++ < 96) {
+      if (sideX < sideY) { sideX += ddx; mapX += stepX; side = 0; }
+      else               { sideY += ddy; mapY += stepY; side = 1; }
+      if (M(mapX, mapY)) hit = 1;
+    }
+    if (!hit) { zbuf[x] = 1e9; continue; }
+
+    const perp = side === 0 ? (mapX - px + (1 - stepX) / 2) / rdX
+                            : (mapY - py + (1 - stepY) / 2) / rdY;
+    const dist = Math.max(0.02, perp);
+    zbuf[x] = dist;
+
+    const lineH = RH / dist;
+    const drawStart = -lineH / 2 + halfH + bob;
+    const drawEnd = lineH / 2 + halfH + bob;
+
+    const kind = M(mapX, mapY);
+    const tex = texWall[kind] || texWall[1];
+
+    let wallX = side === 0 ? py + dist * rdY : px + dist * rdX;
+    wallX -= Math.floor(wallX);
+    let texX = Math.floor(wallX * TEX);
+    if (side === 0 && rdX > 0) texX = TEX - texX - 1;
+    if (side === 1 && rdY < 0) texX = TEX - texX - 1;
+    if (texX < 0) texX = 0; if (texX > TEX - 1) texX = TEX - 1;
+
+    let light = 1.00 - dist * 0.048;
+    if (light < 0.22) light = 0.22;
+    if (side === 1) light *= 0.74;
+
+    const stepT = TEX / lineH;
+    let texPos = (drawStart - halfH - bob + lineH / 2) * stepT;
+
+    let y0 = Math.max(0, Math.ceil(drawStart));
+    let y1 = Math.min(RH - 1, Math.floor(drawEnd));
+    if (y1 >= y0) {
+      texPos += (y0 - drawStart) * stepT;
+      for (let y = y0; y <= y1; y++) {
+        let ty = texPos | 0;
+        texPos += stepT;
+        if (ty < 0) ty = 0; else if (ty > TEX - 1) ty = TEX - 1;
+        buf[y * RW + x] = shade(tex[(ty << TSH) + texX], light);
+      }
+    }
+  }
+
+  /* ---------- 3. 精灵 ---------- */
+  const list = [];
+  for (const e of g.ents) {
+    if (e.taken) continue;
+    if (e.type === 'enemy' && e.hp <= 0) continue;
+    const dx = e.x - px, dy = e.y - py;
+    list.push({ e, d: dx * dx + dy * dy });
+  }
+  /* 传送门也算一个精灵 */
+  list.push({ e: { type: 'portal', x: g.exitX, y: g.exitY, on: g.exitOn }, d: (g.exitX - px) ** 2 + (g.exitY - py) ** 2 });
+  list.sort((a, b) => b.d - a.d);
+
+  const invDet = 1 / (planeX * dirY - dirX * planeY);
+  for (const it of list) {
+    const e = it.e;
+    const sx = e.x - px, sy = e.y - py;
+    const tX = invDet * (dirY * sx - dirX * sy);
+    const tY = invDet * (-planeY * sx + planeX * sy);
+    if (tY <= 0.22) continue;
+
+    const screenX = Math.floor((RW / 2) * (1 + tX / tY));
+    const scale = e.scale || 1;
+    const spriteH = Math.abs(Math.floor(RH / tY)) * scale;
+    const spriteW = spriteH;
+    /* 脚底踩在该距离对应的地面线上，物件才是"站"在地上而不是浮在画面中间 */
+    const groundY = halfH + bob + (0.5 * RH) / tY;
+    const bottom = groundY - spriteH * 0.06;
+    const centerY = bottom - spriteH / 2;
+
+    const x0 = Math.max(0, Math.floor(screenX - spriteW / 2));
+    const x1 = Math.min(RW - 1, Math.floor(screenX + spriteW / 2));
+    const y0 = Math.max(0, Math.floor(centerY - spriteH / 2));
+    const y1 = Math.min(RH - 1, Math.floor(centerY + spriteH / 2));
+    if (x1 < x0 || y1 < y0) continue;
+
+    let tex;
+    if (e.type === 'enemy') tex = e.big ? sprBoss : sprSlime;
+    else if (e.type === 'coin') tex = sprCoin;
+    else if (e.type === 'potion') tex = sprPotion;
+    else if (e.type === 'ammo') tex = sprAmmo;
+    else tex = sprPortal;
+
+    let light = 1.10 - tY * 0.045;
+    if (light < 0.28) light = 0.28;
+
+    const white = e.type === 'enemy' && e.hitT > 0 ? Math.min(1, e.hitT * 3) : 0;
+
+    for (let x = x0; x <= x1; x++) {
+      if (x < 0 || x >= RW) continue;
+      if (tY >= zbuf[x]) continue;                    // 被墙挡住
+      const tx = (((x - (screenX - spriteW / 2)) / spriteW) * TEX) | 0;
+      if (tx < 0 || tx >= TEX) continue;
+      for (let y = y0; y <= y1; y++) {
+        const ty = (((y - (centerY - spriteH / 2)) / spriteH) * TEX) | 0;
+        if (ty < 0 || ty >= TEX) continue;
+        const c = tex[(ty << TSH) + tx];
+        if ((c >>> 24) === 0) continue;               // 透明像素
+        let col = shade(c, light);
+        if (white > 0) {
+          const r = col & 255, g2 = (col >> 8) & 255, b = (col >> 16) & 255;
+          col = ((0xff000000 | (cl(b * (1 - white) + 255 * white) << 16) |
+                  (cl(g2 * (1 - white) + 255 * white) << 8) |
+                  cl(r * (1 - white) + 255 * white)) >>> 0);
+        }
+        buf[y * RW + x] = col;
+      }
+    }
+  }
+
+  /* ---------- 4. 提交到显示画布 ---------- */
+  offCtx.putImageData(imgData, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(off, 0, 0, CW, CH);
+  drawHud();
+}
+
+/* =====================================================================
+   HUD（画在 960x600 上，所以文字清晰）
+   ===================================================================== */
+function txt(s, x, y, color, size, align, bold) {
+  ctx.font = (bold ? 'bold ' : '') + size + 'px "Microsoft YaHei","Segoe UI",sans-serif';
+  ctx.textAlign = align || 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = color;
+  ctx.fillText(s, x, y);
+}
+function bar(x, y, w, h, ratio, fg, bg) {
+  if (!(ratio >= 0)) ratio = 0;
+  if (ratio > 1) ratio = 1;
+  ctx.fillStyle = bg; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = fg; ctx.fillRect(x + 2, y + 2, Math.max(0, (w - 4) * ratio), h - 4);
+}
+
+function drawHud() {
+  /* 准星 */
+  if (g.state === 1) {
+    ctx.strokeStyle = 'rgba(240,246,255,0.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(CW / 2 - 9, CH / 2); ctx.lineTo(CW / 2 - 3, CH / 2);
+    ctx.moveTo(CW / 2 + 3, CH / 2); ctx.lineTo(CW / 2 + 9, CH / 2);
+    ctx.moveTo(CW / 2, CH / 2 - 9); ctx.lineTo(CW / 2, CH / 2 - 3);
+    ctx.moveTo(CW / 2, CH / 2 + 3); ctx.lineTo(CW / 2, CH / 2 + 9);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(240,246,255,0.9)';
+    ctx.fillRect(CW / 2 - 1, CH / 2 - 1, 2, 2);
+  }
+
+  /* 手枪：只在游戏里出现，标题/结算界面不画 */
+  if (g.state === 1) drawGun();
+
+  /* 受伤红屏 */
+  if (g.flashRed > 0) {
+    ctx.fillStyle = 'rgba(180,24,24,' + (g.flashRed * 0.34) + ')';
+    ctx.fillRect(0, 0, CW, CH);
+  }
+  if (g.flashGreen > 0) {
+    ctx.fillStyle = 'rgba(40,190,120,' + (g.flashGreen * 0.22) + ')';
+    ctx.fillRect(0, 0, CW, CH);
+  }
+
+  if (g.state === 1) {
+    /* 左上分数 */
+    txt('分数', 28, 34, 'rgba(168,176,190,1)', 15);
+    txt(String(g.score), 28, 62, '#f6f8fc', 26, 'left', true);
+
+    /* 中上关卡 */
+    const def = LEVELS[g.level - 1];
+    txt('第 ' + g.level + ' / ' + LEVEL_MAX + ' 关 · ' + def.name, CW / 2, 40, '#fad682', 20, 'center', true);
+    txt(CHAPTER_NAME[g.chapter] + '　·　' + g.levelTime.toFixed(0) + ' 秒', CW / 2, 66, 'rgba(160,170,186,1)', 14, 'center');
+
+    /* 左下生命 */
+    txt('生命', 28, CH - 74, 'rgba(168,176,190,1)', 14);
+    bar(28, CH - 64, 190, 16, g.hp / g.maxhp, '#c8383c', 'rgba(20,24,32,0.85)');
+    txt(Math.round(g.hp) + ' / ' + g.maxhp, 120, CH - 51, '#e8ecf3', 13, 'center');
+
+    /* 右下弹药 */
+    txt('弹药', CW - 28, CH - 74, 'rgba(168,176,190,1)', 14, 'right');
+    txt(String(g.ammo), CW - 28, CH - 42, '#f6d27a', 30, 'right', true);
+
+    /* 小地图 */
+    drawMinimap();
+
+    /* Boss 血条 */
+    if (g.bossMax > 0 && g.bossHp > 0) {
+      const bw = 300, bh = 12, bx = CW / 2 - bw / 2, by = CH - 96;
+      txt(g.bossName, bx, by - 8, '#dca0e6', 15, 'left', true);
+      bar(bx, by, bw, bh, Math.max(0, g.bossHp / g.bossMax), '#a447c8', 'rgba(20,24,32,0.85)');
+    }
+
+    /* 提示消息 */
+    if (g.msgT > 0 && g.msg) {
+      const a = Math.min(1, g.msgT);
+      ctx.globalAlpha = a;
+      txt(g.msg, CW / 2, CH - 140, '#cfe6d6', 18, 'center', true);
+      ctx.globalAlpha = 1;
+    }
+
+    /* 剩余敌人 */
+    let alive = 0;
+    for (const e of g.ents) if (e.type === 'enemy' && e.hp > 0) alive++;
+    txt('剩余敌人 ' + alive, CW / 2, 96, alive ? '#f0b4a0' : '#9fe0b4', 14, 'center');
+  }
+
+  if (g.state === 0) drawTitle();
+  if (g.state === 2) drawPause();
+  if (g.state === 3) drawDead();
+  if (g.state === 4) drawWin();
+}
+
+function drawGun() {
+  const bx = CW * 0.81 + g.recoil * 8;
+  const by = CH + 34 + g.recoil * 26;
+  ctx.save();
+  ctx.translate(bx, by);
+  ctx.rotate(-0.05);
+
+  /* 握把：从右下伸进来的一大块，带握纹 */
+  ctx.fillStyle = '#151a20';
+  ctx.beginPath();
+  ctx.moveTo(8, -12); ctx.lineTo(104, 12); ctx.lineTo(132, 146); ctx.lineTo(46, 124);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(70,82,96,0.55)';
+  ctx.lineWidth = 3;
+  for (let i = 0; i < 4; i++) {
+    ctx.beginPath();
+    ctx.moveTo(34 + i * 22, 22 + i * 26);
+    ctx.lineTo(70 + i * 22, 32 + i * 26);
+    ctx.stroke();
+  }
+
+  /* 套筒（枪身横向那一块） */
+  ctx.fillStyle = '#232a33';
+  ctx.beginPath();
+  ctx.moveTo(-74, -8); ctx.lineTo(52, -8); ctx.lineTo(60, -74); ctx.lineTo(-62, -74);
+  ctx.closePath(); ctx.fill();
+
+  /* 枪管：短而粗，比先前那根细长柱子像枪得多 */
+  ctx.fillStyle = '#414c59';
+  ctx.beginPath();
+  ctx.moveTo(-56, -70); ctx.lineTo(-54, -158); ctx.lineTo(42, -158); ctx.lineTo(44, -70);
+  ctx.closePath(); ctx.fill();
+
+  /* 枪管左侧高光 */
+  ctx.fillStyle = '#6e7a88';
+  ctx.beginPath();
+  ctx.moveTo(-56, -70); ctx.lineTo(-54, -158); ctx.lineTo(-38, -158); ctx.lineTo(-42, -70);
+  ctx.closePath(); ctx.fill();
+
+  /* 枪口环 */
+  ctx.fillStyle = '#141920';
+  ctx.fillRect(-57, -172, 102, 16);
+
+  /* 枪口内孔 */
+  ctx.fillStyle = '#080b0f';
+  ctx.beginPath();
+  ctx.ellipse(-6, -176, 22, 6, 0, 0, 6.2832);
+  ctx.fill();
+
+  /* 套筒与枪管的横向分界，让层次看得出来 */
+  ctx.fillStyle = '#525d6b';
+  ctx.fillRect(-62, -74, 122, 4);
+
+  /* 准星 */
+  ctx.fillStyle = '#8b95a2';
+  ctx.fillRect(-7, -186, 14, 16);
+
+  /* 扳机护圈 */
+  ctx.strokeStyle = '#2a313a';
+  ctx.lineWidth = 10;
+  ctx.beginPath();
+  ctx.arc(20, -34, 30, 0.15, Math.PI - 0.15);
+  ctx.stroke();
+
+  /* 枪口火光 */
+  if (g.muzzle > 0) {
+    const k = Math.min(1, g.muzzle / 0.075);
+    const r = 28 + 24 * k;
+    const grd = ctx.createRadialGradient(-4, -176, 3, -4, -176, r);
+    grd.addColorStop(0, 'rgba(255,248,222,' + k + ')');
+    grd.addColorStop(0.42, 'rgba(255,188,78,' + (k * 0.85) + ')');
+    grd.addColorStop(1, 'rgba(255,140,40,0)');
+    ctx.fillStyle = grd;
+    ctx.beginPath(); ctx.arc(-4, -176, r, 0, 6.2832); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawMinimap() {
+  const S = 5, MW = MAPW, MH = MAPH;
+  const w = MW * S, h = MH * S;
+  const ox = CW - w - 22, oy = 116;
+  ctx.fillStyle = 'rgba(6,9,14,0.62)';
+  ctx.fillRect(ox - 4, oy - 4, w + 8, h + 8);
+  ctx.strokeStyle = 'rgba(120,150,185,0.38)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(ox - 4.5, oy - 4.5, w + 9, h + 9);
+
+  const seeR = 10;
+  for (let y = 0; y < MH; y++) for (let x = 0; x < MW; x++) {
+    const d = Math.hypot(x + 0.5 - g.px, y + 0.5 - g.py);
+    if (d > seeR) continue;
+    const k = M(x, y);
+    if (k) {
+      const a = 1 - d / seeR;
+      ctx.fillStyle = 'rgba(150,172,202,' + (0.34 + a * 0.55) + ')';
+      ctx.fillRect(ox + x * S, oy + y * S, S, S);
+    }
+  }
+  // 传送门
+  if (g.exitOn) {
+    const d = Math.hypot(g.exitX - g.px, g.exitY - g.py);
+    if (d < seeR) {
+      ctx.fillStyle = '#6fe39a';
+      ctx.beginPath();
+      ctx.arc(ox + g.exitX * S, oy + g.exitY * S, 3.2, 0, 6.2832);
+      ctx.fill();
+    }
+  }
+  // 敌人
+  for (const e of g.ents) {
+    if (e.type !== 'enemy' || e.hp <= 0) continue;
+    const d = Math.hypot(e.x - g.px, e.y - g.py);
+    if (d > seeR) continue;
+    ctx.fillStyle = e.big ? '#c060d8' : '#e05c5c';
+    ctx.beginPath();
+    ctx.arc(ox + e.x * S, oy + e.y * S, e.big ? 3.4 : 2.2, 0, 6.2832);
+    ctx.fill();
+  }
+  // 玩家
+  ctx.fillStyle = '#ffe27a';
+  ctx.beginPath();
+  ctx.arc(ox + g.px * S, oy + g.py * S, 2.6, 0, 6.2832);
+  ctx.fill();
+  ctx.strokeStyle = '#ffe27a';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(ox + g.px * S, oy + g.py * S);
+  ctx.lineTo(ox + (g.px + Math.cos(g.pa) * 1.6) * S, oy + (g.py + Math.sin(g.pa) * 1.6) * S);
+  ctx.stroke();
+}
+
+function veil(a) {
+  ctx.fillStyle = 'rgba(6,8,12,' + a + ')';
+  ctx.fillRect(0, 0, CW, CH);
+}
+
+function drawTitle() {
+  veil(0.72);
+  txt('地 牢 逃 逸', CW / 2, 168, '#f6f8fc', 46, 'center', true);
+  txt('纯 JavaScript 手写光线投射 · 无引擎 · 无图片素材', CW / 2, 204, '#96c8aa', 17, 'center');
+
+  const rows = [
+    ['W A S D', '移动 / 侧移'],
+    ['鼠标', '转向（点击画面锁定指针）'],
+    ['鼠标左键', '开火'],
+    ['Shift', '奔跑'],
+    ['Esc', '暂停 / 继续'],
+    ['R', '重新开始']
+  ];
+  let y = 252;
+  for (const [k, v] of rows) {
+    txt(k, CW / 2 - 150, y, '#e6eaf0', 17, 'left', true);
+    txt(v, CW / 2 - 30, y, '#b8c2d0', 17, 'left');
+    y += 30;
+  }
+  txt('1 / 2 / 3  直接跳到第一 / 二 / 三章', CW / 2, y + 14, '#96c8aa', 17, 'center');
+  txt('三章共 15 关，每章尽头守着一只 Boss', CW / 2, y + 44, '#8b96a6', 14, 'center');
+
+  const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 320);
+  ctx.globalAlpha = pulse;
+  txt('点击画面或按 Enter 开始', CW / 2, y + 96, '#9fe0b4', 21, 'center', true);
+  ctx.globalAlpha = 1;
+}
+
+function drawPause() {
+  veil(0.68);
+  txt('暂 停', CW / 2, 250, '#f6f8fc', 38, 'center', true);
+  const def = LEVELS[g.level - 1];
+  txt(CHAPTER_NAME[g.chapter] + '　第 ' + g.level + ' 关 · ' + def.name, CW / 2, 288, '#fad682', 16, 'center');
+  txt('按 Esc 继续游戏', CW / 2, 350, '#cfd8e4', 18, 'center');
+  txt('按 R 重新开始整局', CW / 2, 382, '#8b96a6', 16, 'center');
+}
+
+function drawDead() {
+  veil(0.7);
+  txt('你 倒 下 了', CW / 2, 250, '#e87070', 40, 'center', true);
+  txt('分数 ' + g.score + '　·　走到第 ' + g.level + ' 关', CW / 2, 296, '#cfd8e4', 18, 'center');
+  txt('按 R 或 Enter 从本关重试', CW / 2, 356, '#9fe0b4', 19, 'center', true);
+}
+
+function drawWin() {
+  veil(0.74);
+  txt('逃 出 地 牢', CW / 2, 250, '#96f0b4', 44, 'center', true);
+  txt('三章 15 关全部通过', CW / 2, 292, '#b4d2be', 18, 'center');
+  txt('最终分数 ' + g.score, CW / 2, 340, '#fad682', 24, 'center', true);
+  txt('按 R 或 Enter 再玩一次', CW / 2, 396, '#9fe0b4', 18, 'center');
+}
+
+/* =====================================================================
+   主循环
+   ===================================================================== */
+let last = 0;
+
+function loop(ts) {
+  if (!last) last = ts;
+  let dt = (ts - last) / 1000;
+  last = ts;
+  if (dt > 0.1) dt = 0.1;          // 切标签页回来不要瞬移
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+/* ---------------- 启动 ---------------- */
+const params = new URLSearchParams(location.search);
+buildTextures(0);
+/* 把玩家放到某个实体前面，用来一眼看到 Boss */
+function standInFront(e, dist) {
+  for (let a = 0; a < 6.2832; a += 0.35) {
+    const x = e.x + Math.cos(a) * dist, y = e.y + Math.sin(a) * dist;
+    if (canStand(x, y)) {
+      g.px = x; g.py = y;
+      g.pa = Math.atan2(e.y - y, e.x - x);
+      return true;
+    }
+  }
+  return false;
+}
+
+if (params.has('level')) {
+  const lv = Math.max(1, Math.min(LEVEL_MAX, parseInt(params.get('level'), 10) || 1));
+  startGame(lv);
+  if (params.has('boss')) {
+    const b = g.ents.find(e => e.type === 'enemy' && e.big);
+    if (b) standInFront(b, 4.2);
+  }
+} else if (params.has('demo')) {
+  startGame(parseInt(params.get('demo'), 10) || 1);
+  /* 自动演示：模拟真人走位 + 转身 + 开火，便于无头浏览器截图 */
+  let t = 0;
+  setInterval(() => {
+    t += 1;
+    keys['w'] = (t % 44) < 34;
+    keys['shift'] = (t % 44) >= 22;
+    g.pa += 0.006;
+    if (t % 9 === 0 && g.ammo > 0) shoot();
+  }, 50);
+} else {
+  g.state = 0;
+  buildLevel(1);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

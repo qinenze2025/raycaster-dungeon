@@ -6,12 +6,15 @@
 
 > 上面这段动图不是效果图，也不是剪出来的视频：它是程序自己的 `--anim` 模式按脚本跑了一遍、逐帧导出后合成的。走路、转头、开枪、枪口火光、怪物扑上来、HUD 上的弹药与剩余敌人数变化，全部来自这份代码的真实运行结果。
 
-## 不想装编译器？直接下载就能玩
+## 三种方式看它跑起来
 
-- **Windows 玩家**：下载 [`release/dungeon.exe`](release/dungeon.exe)（进入页面后点右上角 **Download**），**双击即可运行**。不需要安装 gcc，不需要任何运行库，只用到 Windows 自带的 `gdi32 / user32`。
-- **想自己编译**：见下面的「快速开始」，一条 `gcc` 命令即可，也可以直接双击 `run.bat`。
+- **① 直接在浏览器里玩（最快，什么都不用装）**：打开 [`docs/play.html`](https://qinenze2025.github.io/raycaster-dungeon/play.html)，键盘 `W A S D` 移动、鼠标转向、左键开火。这是同一套算法（DDA 光线投射、逐列深度缓冲、逐像素地面投射、程序化贴图、程序化关卡）的 JavaScript 移植，用于在网页上直接体验；**C 版是本体**，见下面的源码。
+- **② Windows 玩家**：下载 [`release/dungeon.exe`](release/dungeon.exe)（进入页面后点右上角 **Download**），**双击即可运行**。不需要安装 gcc，不需要任何运行库，只用到 Windows 自带的 `gdi32 / user32`。
+- **③ 想自己编译**：见下面的「快速开始」，一条 `gcc` 命令即可，也可以直接双击 `run.bat`。
 
 > `release/dungeon.exe` 与仓库里这份源码是同一版本编译出来的；如果你改了代码，重新 `make` 一次就会生成新的 `dungeon.exe`。
+>
+> 仓库同时提供 [`docs/index.html`](docs/index.html) 作为项目主页（GitHub Pages 部署），用浏览器打开可以看到动图、三章截图与技术要点。
 
 游戏一共 **15 关，分三个章节**：灰石地牢 → 熔火矿脉 → 霜寂深渊。每章 5 关，换一整套墙面、地面、天花板的材质；敌人逐关变多、变硬、变快，每章最后一关守着一只 Boss。
 
@@ -250,6 +253,8 @@ raycaster-dungeon/
 │   ├── world.h / world.c   玩家、碰撞、敌人 AI、射击、拾取、关卡推进、状态机
 │   └── gui.c               Win32 窗口、输入、HUD、小地图、暂停菜单、--shot 截图
 ├── docs/
+│   ├── index.html          项目主页（GitHub Pages 部署用）
+│   ├── play.html           浏览器版游戏：同算法的 JS 移植，点开就能玩
 │   ├── demo.gif            运行演示动图（程序 --anim 模式逐帧导出后合成）
 │   ├── screenshot.png      实际运行截图（第一关）
 │   ├── start.png           标题界面

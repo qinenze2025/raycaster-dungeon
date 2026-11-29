@@ -111,6 +111,7 @@
     <span class="tag">Win32 + GDI</span>
     <span class="tag">零第三方库</span>
     <span class="tag">15 关 · 3 章节</span>
+    <span class="tag">浏览器直接可玩</span>
     <span class="tag">约 3300 行</span>
   </div>
 </header>
@@ -121,14 +122,24 @@
 <p class="cap">上面这段不是效果图，是程序自己的 <code>--anim</code> 模式按脚本跑了一遍、逐帧导出后合成的真实运行画面。</p>
 
 <div class="cta">
-  <a class="btn btn-main" href="https://github.com/qinenze2025/raycaster-dungeon/raw/main/release/dungeon.exe">
-    下载 Windows 版（双击即玩 · 176 KB）
-  </a>
-  <a class="btn btn-ghost" href="https://github.com/qinenze2025/raycaster-dungeon">
-    查看源码
+  <a class="btn btn-main" href="play.html" style="font-size:17px;padding:15px 34px">
+    ▶ 直接在浏览器里玩（不用下载）
   </a>
 </div>
-<p class="cap">下载后双击 <code>dungeon.exe</code> 即可，不需要装编译器，不需要任何运行库。</p>
+<p class="cap">
+  点上面这个按钮就能玩，<b>键盘 W A S D 移动、鼠标转向、左键开火</b>，不需要下载、不需要装任何东西。
+  浏览器版是和 C 版同一套算法的 JavaScript 移植：DDA 光线投射、逐列深度缓冲、逐像素地面投射、程序化贴图，一个都不少。
+</p>
+
+<div class="cta" style="margin-top:22px">
+  <a class="btn btn-ghost" href="https://github.com/qinenze2025/raycaster-dungeon/raw/main/release/dungeon.exe">
+    下载 Windows 原生版（176 KB）
+  </a>
+  <a class="btn btn-ghost" href="https://github.com/qinenze2025/raycaster-dungeon">
+    查看 C 源码
+  </a>
+</div>
+<p class="cap">原生版双击 <code>dungeon.exe</code> 即可，不需要装编译器，不需要任何运行库。</p>
 
 <h2>三个章节，一张图换一套世界</h2>
 <p class="lead">每 5 关一个章节，墙面、地面、天花板的材质整套换掉，每章最后一关守着一只 Boss。</p>
