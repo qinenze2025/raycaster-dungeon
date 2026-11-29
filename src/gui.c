@@ -542,19 +542,16 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     if (make_canvas() != 0) return 1;
     make_gdi();
 
-    if (argv && argc >= 3) {
-        int wide = 0;
-        char path[512];
-        WideCharToMultiByte(CP_ACP, 0, argv[2], -1, path, sizeof(path), NULL, NULL);
-        for (wide = 0; path[wide]; wide++);
+    /* --shot 出图 out.bmp [x y 角度] [fire]：无窗口渲染一帧并存盘 */
+    if (argv && argc >= 3 && wcscmp(argv[1], L"--shot") == 0) {
+        char   path[512];
+        double px   = (argc > 3) ? _wtof(argv[3]) : 0.0;
+        double py   = (argc > 4) ? _wtof(argv[4]) : 0.0;
+        double pa   = (argc > 5) ? _wtof(argv[5]) : 0.0;
+        int    fire = (argc > 6) && wcscmp(argv[6], L"fire") == 0;
 
-        if (wcscmp(argv[1], L"--shot") == 0) {
-            double px = (argc > 3) ? _wtof(argv[3]) : 0.0;
-            double py = (argc > 4) ? _wtof(argv[4]) : 0.0;
-            double pa = (argc > 5) ? _wtof(argv[5]) : 0.0;
-            int fire = (argc > 6 && wcscmp(argv[6], L"fire") == 0);
-            return shot_mode(path, px, py, pa, fire);
-        }
+        WideCharToMultiByte(CP_ACP, 0, argv[2], -1, path, sizeof(path), NULL, NULL);
+        return shot_mode(path, px, py, pa, fire);
     }
 
     /* ---- 正常窗口模式 ---- */
@@ -582,12 +579,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
-
-    if (argv && argc >= 2) {
-        char path[512];
-        WideCharToMultiByte(CP_UTF8, 0, argv[1], -1, path, sizeof(path), NULL, NULL);
-        (void)path;
-    }
 
     g_last_time = now_sec();
     SetTimer(g_hwnd, 1, 16, NULL);
