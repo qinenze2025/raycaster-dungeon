@@ -761,6 +761,107 @@ static int shot_mode(const char *out, int level, int mode)
     return 0;
 }
 
+/* ---------------- 演示动图录制 ---------------- */
+
+/* 逐帧推进世界并整屏导出，用来在 README 里放一段真实运行的 GIF。
+ * 和 --shot 一样不需要人工操作，跑一遍就是一段可复现的演示。 */
+static int anim_mode(const wchar_t *dir, int level, int frames)
+{
+    char dir_mb[512];
+    int i;
+
+    if (frames < 2) frames = 2;
+    if (frames > 400) frames = 400;
+    WideCharToMultiByte(CP_ACP, 0, dir, -1, dir_mb, sizeof(dir_mb), NULL, NULL);
+
+    world_init(&g_w);
+    world_start_level(&g_w, level);
+    g_w.state = ST_PLAY;
+    g_w.msg_t = 0.0;                       /* 演示时不要过场提示挡住画面 */
+
+    /* 出生点的朝向是"出口方向"，可能正对着一面很近的墙。
+     * 先扫一圈，挑最开阔的方向起步，录出来才有纵深 */
+    {
+        double best = -1.0, besta = g_w.pa;
+        int a, s;
+        for (a = 0; a < 48; a++) {
+            double ang = a * 6.283185307179586 / 48.0;
+            double reach = 0.0;
+            for (s = 1; s <= 8; s++) {
+                double tx = g_w.px + cos(ang) * (double)s;
+                double ty = g_w.py + sin(ang) * (double)s;
+                if (!world_can_stand(&g_w, tx, ty)) break;
+                reach = (double)s;
+            }
+            if (reach > best) { best = reach; besta = ang; }
+        }
+        g_w.pa = besta;
+    }
+
+    for (i = 0; i < frames; i++) {
+        char path[640];
+        input_t in;
+        fb_t shot;
+        int blocked;
+        double target_d = 1e9;
+
+        /* 前方 1.4 格走不过去就原地转头，免得整段动画都在怼墙 */
+        blocked = !world_can_stand(&g_w,
+                                   g_w.px + cos(g_w.pa) * 1.4,
+                                   g_w.py + sin(g_w.pa) * 1.4);
+        if (blocked) g_w.pa -= 0.13;
+
+        /* 有敌人就慢慢把镜头转过去，动图里才能拍到"打中"的那一下 */
+        {
+            const ent_t *target = NULL;
+            double nd = 1e9;
+            int k;
+
+            for (k = 0; k < g_w.ent_n; k++) {
+                const ent_t *e = &g_w.ents[k];
+                double dx, dy, d2;
+                if (!e->active || e->type != ENT_ENEMY || e->dying > 0.0) continue;
+                dx = e->x - g_w.px;
+                dy = e->y - g_w.py;
+                d2 = dx * dx + dy * dy;
+                if (d2 > 42.0) continue;
+                if (!world_los(&g_w, g_w.px, g_w.py, e->x, e->y)) continue;
+                if (d2 < nd) { nd = d2; target = e; }
+            }
+            if (target) {
+                double want = atan2(target->y - g_w.py, target->x - g_w.px);
+                double diff = want - g_w.pa;
+                while (diff >  3.14159265358979) diff -= 6.283185307179586;
+                while (diff < -3.14159265358979) diff += 6.283185307179586;
+                g_w.pa += diff * 0.45;
+                target_d = sqrt(nd);
+            }
+        }
+
+        memset(&in, 0, sizeof(in));
+        /* 走走停停；贴近敌人就站定开火，免得整张脸糊在镜头上 */
+        in.fwd   = !blocked && target_d > 2.2 && (i % 44) < 36;
+        in.run   = (i % 44) >= 22;
+        in.shoot = (i % 12 == 0) || (i % 12 == 1);
+
+        world_update(&g_w, &in, 1.0 / 20.0);
+        render_frame(&g_fb, &g_w);
+        compose();
+
+        snprintf(path, sizeof(path), "%s\\frame%03d.bmp", dir_mb, i);
+        shot.w = WIN_W;
+        shot.h = WIN_H;
+        shot.px = (uint32_t *)g_bits;
+        if (fb_save_bmp(&shot, path) != 0) {
+            fprintf(stderr, "write %s failed\n", path);
+            return 1;
+        }
+    }
+
+    printf("wrote %d frames to %s\n", frames, dir_mb);
+    return 0;
+}
+
 /* ---------------- 入口 ---------------- */
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
@@ -798,6 +899,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 
         WideCharToMultiByte(CP_ACP, 0, argv[2], -1, path, sizeof(path), NULL, NULL);
         return shot_mode(path, level, mode);
+    }
+
+    /* --anim <目录> [关卡 1-15] [帧数]：逐帧导出，用来合成 README 里的演示动图 */
+    if (argv && argc >= 3 && wcscmp(argv[1], L"--anim") == 0) {
+        int level  = (argc > 3) ? _wtoi(argv[3]) : 1;
+        int frames = (argc > 4) ? _wtoi(argv[4]) : 60;
+        return anim_mode(argv[2], level, frames);
     }
 
     /* ---- 正常窗口模式 ---- */

@@ -2,6 +2,17 @@
 
 一个**用 C 语言从零手写的第一人称 3D 地牢闯关游戏**。没有游戏引擎、没有 OpenGL、没有显卡加速、**没有一张图片素材**——屏幕上你看到的砖墙、石墙、木门、地面、天花板、史莱姆、深渊之主、金币、药水，全部是程序启动时用数学公式算出来的。
 
+![运行演示](docs/demo.gif)
+
+> 上面这段动图不是效果图，也不是剪出来的视频：它是程序自己的 `--anim` 模式按脚本跑了一遍、逐帧导出后合成的。走路、转头、开枪、枪口火光、怪物扑上来、HUD 上的弹药与剩余敌人数变化，全部来自这份代码的真实运行结果。
+
+## 不想装编译器？直接下载就能玩
+
+- **Windows 玩家**：下载 [`release/dungeon.exe`](release/dungeon.exe)（进入页面后点右上角 **Download**），**双击即可运行**。不需要安装 gcc，不需要任何运行库，只用到 Windows 自带的 `gdi32 / user32`。
+- **想自己编译**：见下面的「快速开始」，一条 `gcc` 命令即可，也可以直接双击 `run.bat`。
+
+> `release/dungeon.exe` 与仓库里这份源码是同一版本编译出来的；如果你改了代码，重新 `make` 一次就会生成新的 `dungeon.exe`。
+
 游戏一共 **15 关，分三个章节**：灰石地牢 → 熔火矿脉 → 霜寂深渊。每章 5 关，换一整套墙面、地面、天花板的材质；敌人逐关变多、变硬、变快，每章最后一关守着一只 Boss。
 
 ![游戏截图](docs/screenshot.png)
@@ -12,9 +23,13 @@
 
 ## 快速开始
 
+**方式零：不编译，直接玩**
+
+下载 [`release/dungeon.exe`](release/dungeon.exe)（点页面右上角 **Download**），双击运行。这是与源码同版本编译出来的 Windows 可执行文件，不需要装 gcc，也不需要任何第三方运行库。
+
 **方式一：双击运行**
 
-直接双击目录里的 `run.bat`。首次运行会自动调用 gcc 编译，然后弹出游戏窗口。
+拿到源码后，直接双击目录里的 `run.bat`。首次运行会自动调用 gcc 编译，然后弹出游戏窗口。
 
 **方式二：手动编译（Windows + MinGW / w64devkit）**
 
@@ -221,6 +236,7 @@ raycaster-dungeon/
 │   ├── world.h / world.c   玩家、碰撞、敌人 AI、射击、拾取、关卡推进、状态机
 │   └── gui.c               Win32 窗口、输入、HUD、小地图、暂停菜单、--shot 截图
 ├── docs/
+│   ├── demo.gif            运行演示动图（程序 --anim 模式逐帧导出后合成）
 │   ├── screenshot.png      实际运行截图（第一关）
 │   ├── start.png           标题界面
 │   ├── menu.png            暂停菜单
@@ -231,6 +247,8 @@ raycaster-dungeon/
 │   ├── frost.png           第三章 霜寂深渊
 │   ├── boss-void.png       第三章 Boss（深渊主宰）
 │   └── lv2.png ~ lv4.png   第一章第 2 至 4 关
+├── release/
+│   └── dungeon.exe         与源码同版本编译的可执行文件，双击即玩（免装编译器）
 ├── Makefile
 ├── CMakeLists.txt
 └── run.bat
@@ -245,6 +263,7 @@ raycaster-dungeon/
 ./dungeon-console.exe --shot docs/frost.bmp 12       # 第 12 关（霜寂深渊）
 ./dungeon-console.exe --shot docs/menu.bmp 2 menu    # 暂停菜单
 ./dungeon-console.exe --shot docs/start.bmp 1 ready  # 标题界面
+./dungeon-console.exe --anim frames 6 60             # 逐帧导出 60 张，用来合成 README 顶部的动图
 ```
 
 ---
